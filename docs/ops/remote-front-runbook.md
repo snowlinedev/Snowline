@@ -71,6 +71,19 @@ login page. Claude.ai's connector redirects to
 (CLI clients). A client already stored whose redirect host is no longer listed
 stops working: add the host before connecting a new kind of client.
 
+**Restrict where machine calls come from.** `REMOTE_FRONT_ALLOWED_SOURCE_CIDRS`
+(in `[env]`, comma-separated CIDR ranges) makes `/mcp`, `/token`, `/register`
+and `/revoke` answer 403 to any address outside the list. `/authorize`, `/login`
+and the discovery metadata stay open, because your own browser reaches them.
+The deployed value is Anthropic's published outbound ranges
+(<https://platform.claude.com/docs/en/api/ip-addresses>):
+`160.79.104.0/21,153.61.208.0/20`. On fly also set
+`REMOTE_FRONT_CLIENT_IP_HEADER = "Fly-Client-IP"`: the app sees fly's proxy as
+its socket peer, and that header carries the real caller. A refusal is logged
+with the address (`fly logs | grep refused`), which is how you find the range
+to add when a new client cannot connect. Consequence: `curl .../mcp` from your
+own machine now returns 403, not 401.
+
 ## 3. The exposed surface is CONFIG — compose a `remote` surface on the primary
 
 Do **not** point the front at `main`. Claude.ai conversations ingest untrusted

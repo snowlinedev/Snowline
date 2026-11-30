@@ -26,6 +26,13 @@ primary_region = "iad"
   # connector callback is https://claude.ai/api/mcp/auth_callback). Add a host
   # here before connecting a new kind of client; `localhost` admits CLI clients.
   REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS = "claude.ai,claude.com"
+  # Only these source ranges may call /mcp, /token, /register and /revoke:
+  # Anthropic's published outbound ranges (platform.claude.com/docs/en/api/
+  # ip-addresses). /authorize + /login stay open for the owner's browser. Add a
+  # provider's ranges here before connecting it. The address is read from the
+  # header fly's proxy sets.
+  REMOTE_FRONT_ALLOWED_SOURCE_CIDRS = "160.79.104.0/21,153.61.208.0/20"
+  REMOTE_FRONT_CLIENT_IP_HEADER = "Fly-Client-IP"
   REMOTE_FRONT_STORE_PATH = "/data/remote-front.db"
   TS_STATE_DIR = "/data/tailscale"
   TS_HOSTNAME = "snowline-remote-front"
