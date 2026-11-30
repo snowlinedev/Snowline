@@ -102,6 +102,10 @@ class InvalidNameError(ValueError):
     """A supplied memory name is not valid kebab-case."""
 
 
+class NameTakenError(ValueError):
+    """A create-only `remember` named a memory that already exists."""
+
+
 class InvalidScopeError(ValueError):
     """A supplied scope slug doesn't match the platform slug grammar."""
 
@@ -397,8 +401,15 @@ def remember(
     description: str | None = None,
     kind: str | None = None,
     scope: str | None = None,
+    *,
+    create_only: bool = False,
 ) -> dict:
     """Save durable working context, UPSERTING by `name`.
+
+    `create_only=True` (the public `remote` surface) refuses a name that
+    already holds a live memory instead of overwriting it: the upsert replaces
+    content, description, kind AND scope in place with no prior version kept,
+    so an overwrite from the public door would be a delete in all but name.
 
     A blank `content` is rejected. A PROVIDED `name` is auto-normalized to
     kebab-case (issue #48) — lowercased, with underscores/spaces/other invalid
@@ -433,6 +444,16 @@ def remember(
         name = normalize_name_or_raise(name)
     else:
         name = validate_name(slugify_to_name(description or content))
+
+    if create_only:
+        taken = session.scalar(
+            select(Memory.id).where(Memory.name == name, Memory.forgotten.is_(False))
+        )
+        if taken is not None:
+            raise NameTakenError(
+                f"a memory named {name!r} already exists and this surface cannot "
+                "update existing memories — save under a new name"
+            )
 
     # The authoring clock for this write (#80): local `now()` (made strictly
     # monotonic against our own prior write to this name) almost always wins the

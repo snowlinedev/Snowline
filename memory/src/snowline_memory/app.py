@@ -37,7 +37,7 @@ from snowline_plugin_sdk.train import cached_running_train
 
 from snowline_memory import config, memory, registration
 from snowline_memory.db import session_scope
-from snowline_memory.mcp_surface import build_main_surface
+from snowline_memory.mcp_surface import build_main_surface, build_remote_surface
 
 # The manifest ingest path §4 declares (matched by the pairing CLI); memory's
 # replication routes mount under this + the admin prefix, as plain FastAPI routes
@@ -81,6 +81,8 @@ def create_app(
     # httpx logger (idempotent; rationale lives with the filter in the SDK).
     install_heartbeat_httpx_filter()
     main_surface = build_main_surface()
+    # The curated surface the public remote front reaches (`/remote/mcp`).
+    remote_surface = build_remote_surface()
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
@@ -90,6 +92,7 @@ def create_app(
         # app lifespan (the monolith/governance pattern).
         async with contextlib.AsyncExitStack() as stack:
             await stack.enter_async_context(main_surface.session_manager.run())
+            await stack.enter_async_context(remote_surface.session_manager.run())
             # The registration HEARTBEAT (issue #39): first beat immediately
             # (the boot registration), then a re-assert every interval so a
             # platform restart — whose in-memory registry boots empty — heals
@@ -165,6 +168,8 @@ def create_app(
     # mount at the PREFIX (`/`), NOT the full path — mounting at `/mcp` would
     # double to `/mcp/mcp` (the #28 lesson governance hit). `/health` is a route
     # registered above, so it still wins over the `/` mount.
+    # `/remote` → `/remote/mcp`; must precede the `/` catch-all mount.
+    app.mount("/remote", remote_surface.streamable_http_app())
     app.mount("/", main_surface.streamable_http_app())
 
     return app

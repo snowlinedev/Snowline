@@ -67,6 +67,29 @@ def test_shadow_surface_served_at_shadow_mcp_and_isolated(monkeypatch):
     assert "record_decision" not in names  # the isolation property, over HTTP
 
 
+def test_remote_surface_served_at_remote_mcp_and_read_only(monkeypatch):
+    """The `remote` surface (what the public remote front reaches) is at exactly
+    `/remote/mcp` and carries ONLY the real-graph reads. Pinned as an exact set:
+    a write verb — or any new tool — must not reach the public door by
+    accident."""
+    names = anyio.run(_list_tools, _app(monkeypatch), "/remote/mcp")
+    assert names == sorted(
+        [
+            "applicable_artifacts",
+            "applicable_decisions",
+            "artifacts_for_path",
+            "get_artifact",
+            "get_artifact_version",
+            "get_decision",
+            "governance_corpus_search",
+            "list_artifact_versions",
+            "list_artifacts",
+            "list_decisions",
+            "unreconciled_decisions",
+        ]
+    )
+
+
 def test_no_double_path_mount(monkeypatch):
     """Regression: the buggy mount served the endpoint at `/mcp/mcp`. With the
     surfaces mounted at the prefix (`/` and `/shadow`) the doubled path must 404,

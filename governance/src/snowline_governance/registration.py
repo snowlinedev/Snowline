@@ -75,7 +75,15 @@ def build_manifest(base_url: str | None = None) -> dict:
         # surface; the speculation surface on `/shadow/mcp` (shadow writes +
         # read-real grounding, NO real-write) composes onto `shadow` — the
         # isolation mirrors the MCP isolation (decision 8a7f0a11).
-        "surfaces": {"/mcp": "main", "/shadow/mcp": "shadow"},
+        # `/remote/mcp` (reads only) composes onto `remote`, the surface the
+        # public remote front reaches; a native mapping wins over the gateway's
+        # projection of `main` (gateway.md §2a), so listing governance in the
+        # `remote` allowlist exposes exactly these reads.
+        "surfaces": {
+            "/mcp": "main",
+            "/shadow/mcp": "shadow",
+            "/remote/mcp": "remote",
+        },
         # Replication opt-in (replication-continuity §4, #79): ADVISORY
         # metadata the §5 pairing step reads — the platform never routes
         # events. The block is additive; a platform predating #78's registry

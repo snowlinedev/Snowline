@@ -64,6 +64,29 @@ def test_main_surface_served_at_mcp():
     }
 
 
+def test_remote_surface_served_at_remote_mcp_without_forget():
+    """The `remote` surface (what the public remote front reaches) is at exactly
+    `/remote/mcp`: the reads plus `remember`, and NOT `forget`. Pinned as an
+    exact set so a new `main` tool never reaches the public door by accident."""
+    names = anyio.run(_list_tools, _app(), "/remote/mcp")
+    assert names == ["list_memories", "memory_digest", "recall", "remember"]
+    assert "forget" in anyio.run(_list_tools, _app(), "/mcp")
+
+
+def test_remote_surface_fails_loud_on_an_unknown_allowlisted_tool(monkeypatch):
+    """A renamed/removed tool left in `REMOTE_TOOLS` must not silently shrink
+    the surface."""
+    import pytest
+
+    from snowline_memory import mcp_surface
+
+    monkeypatch.setattr(
+        mcp_surface, "REMOTE_TOOLS", mcp_surface.REMOTE_TOOLS | {"no_such_tool"}
+    )
+    with pytest.raises(RuntimeError, match="no_such_tool"):
+        mcp_surface.build_remote_surface()
+
+
 def test_no_double_path_mount():
     """Regression: mounting `streamable_http_app()` at `/mcp` would serve the
     endpoint at `/mcp/mcp`. With the surface mounted at the prefix (`/`) the

@@ -40,7 +40,11 @@ from snowline_governance import (
     replication_stream,
 )
 from snowline_governance.db import session_scope
-from snowline_governance.mcp_surface import build_main_surface, build_shadow_surface
+from snowline_governance.mcp_surface import (
+    build_main_surface,
+    build_remote_surface,
+    build_shadow_surface,
+)
 from snowline_governance.milestone_client import MilestoneClient
 from snowline_governance.replication_stream import INGEST_PATH
 from snowline_governance.scope_client import HttpScopeClient, ScopeClient
@@ -86,6 +90,10 @@ def create_app(
     shadow_surface = build_shadow_surface(
         scope_client=scope_client, milestone_client=milestone_client
     )
+    # The read-only surface the public remote front reaches (`/remote/mcp`).
+    remote_surface = build_remote_surface(
+        scope_client=scope_client, milestone_client=milestone_client
+    )
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
@@ -97,6 +105,7 @@ def create_app(
         async with contextlib.AsyncExitStack() as stack:
             await stack.enter_async_context(main_surface.session_manager.run())
             await stack.enter_async_context(shadow_surface.session_manager.run())
+            await stack.enter_async_context(remote_surface.session_manager.run())
             # The decision-event EMIT delivery loop (spec §7) rides the lifespan
             # in a task group, mirroring how the monolith runs its delivery /
             # reconcile loops. It drains the transactional-outbox deliveries on a
@@ -214,6 +223,8 @@ def create_app(
     # More-specific `/shadow` is mounted BEFORE `/` so Starlette matches it first;
     # `/health` is a route registered above, so it still wins over the `/` mount.
     app.mount("/shadow", shadow_surface.streamable_http_app())
+    # `/remote` → `/remote/mcp`, the read-only surface; before `/` like `/shadow`.
+    app.mount("/remote", remote_surface.streamable_http_app())
     app.mount("/", main_surface.streamable_http_app())
 
     return app

@@ -41,7 +41,11 @@ def test_register_posts_the_right_manifest():
     assert m["mcp_path"] == "/mcp"
     assert m["health_path"] == "/health"
     # The surface mapping: /mcp -> the platform's `main` named surface.
-    assert m["surfaces"] == {"/mcp": "main", "/shadow/mcp": "shadow"}
+    assert m["surfaces"] == {
+        "/mcp": "main",
+        "/shadow/mcp": "shadow",
+        "/remote/mcp": "remote",
+    }
     # The `ui` block (ui-shell.md §3, issue #55) — governance's shadow-
     # discussions contribution: one `stat` widget + two pages (`table` list,
     # `thread` detail keyed on the branch id).
@@ -127,7 +131,11 @@ def test_manifest_is_accepted_by_the_platform_model():
 
     m = PluginManifest(**registration.build_manifest("http://gov.example:8801"))
     assert m.name == "governance"
-    assert m.surfaces == {"/mcp": "main", "/shadow/mcp": "shadow"}
+    assert m.surfaces == {
+        "/mcp": "main",
+        "/shadow/mcp": "shadow",
+        "/remote/mcp": "remote",
+    }
     # The `ui` block validates against the platform's own UIBlock/UIWidget/
     # UIPage models too (issue #55) — the same contract both sides share.
     assert m.ui is not None

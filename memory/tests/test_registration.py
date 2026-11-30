@@ -41,7 +41,7 @@ def test_register_posts_the_right_manifest():
     assert m["mcp_path"] == "/mcp"
     assert m["health_path"] == "/health"
     # One surface, mapped onto the platform's `main` — no isolated surface.
-    assert m["surfaces"] == {"/mcp": "main"}
+    assert m["surfaces"] == {"/mcp": "main", "/remote/mcp": "remote"}
     # Replication opt-in (replication-continuity §4, #80): pairing discovery
     # keys on this block — without it memory is silently left out of the pair.
     # The vocabulary is memory's OWN emitted subset, sorted.
@@ -77,4 +77,4 @@ def test_manifest_is_accepted_by_the_platform_model():
 
     m = PluginManifest(**registration.build_manifest("http://mem.example:8802"))
     assert m.name == "memory"
-    assert m.surfaces == {"/mcp": "main"}
+    assert m.surfaces == {"/mcp": "main", "/remote/mcp": "remote"}
