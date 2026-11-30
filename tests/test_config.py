@@ -148,3 +148,37 @@ def test_validate_accepts_allowlist_named_in_both_envs(monkeypatch):
 
     monkeypatch.delenv("SNOWLINE_SURFACE_PLUGINS")
     config.validate_surface_plugins(config.surface_plugins(), config.surfaces())
+
+
+# --- native-only allowlists (`<surface>=native:<plugins>`) ------------------
+
+
+def test_native_prefix_yields_a_native_only_allowlist(monkeypatch):
+    """`remote=native:governance,pm` parses to a `NativeOnlyAllowlist` — still a
+    frozenset of the plugin names (every existing consumer is unchanged), with
+    the `native_only` flag the gateway reads. A plain list on another surface
+    is an ordinary frozenset with no flag."""
+    import pytest  # noqa: F401  (kept local: this block is self-contained)
+
+    monkeypatch.setenv(
+        "SNOWLINE_SURFACE_PLUGINS",
+        "main=*;core=governance;remote= native: governance , pm",
+    )
+    parsed = config.surface_plugins()
+    assert parsed["remote"] == frozenset({"governance", "pm"})
+    assert isinstance(parsed["remote"], config.NativeOnlyAllowlist)
+    assert parsed["remote"].native_only is True
+    assert not getattr(parsed["core"], "native_only", False)
+    assert parsed["main"] is None
+
+
+def test_native_prefix_rejects_star_and_empty(monkeypatch):
+    """`native:*` and `native:` are config errors — a native-only surface needs
+    an explicit plugin list, and a mistake here must kill boot, not widen (or
+    empty) the public surface."""
+    import pytest
+
+    for bad in ("remote=native:*", "remote=native:", "remote=native:gov,,pm"):
+        monkeypatch.setenv("SNOWLINE_SURFACE_PLUGINS", bad)
+        with pytest.raises(ConfigError):
+            config.surface_plugins()

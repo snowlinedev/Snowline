@@ -86,8 +86,10 @@ compose a dedicated named surface, list it in BOTH envs, and restart the platfor
 ```sh
 # Mount a `remote` surface alongside the daily-driver `main` + `shadow`:
 SNOWLINE_SURFACES="main,shadow,remote"
-# Compose it read-heavy — e.g. governance + memory only, no PM writes:
-SNOWLINE_SURFACE_PLUGINS="main=*;remote=governance,memory"
+# `native:` = each listed plugin contributes ONLY its own curated
+# `/remote/mcp` tool set; a plugin without one contributes nothing, instead of
+# its whole `main` (gateway.md §2a).
+SNOWLINE_SURFACE_PLUGINS="main=*;remote=native:governance,memory,pm"
 ```
 
 That serves the composed surface at `http://<primary>.<tailnet>.ts.net:8850/remote/mcp/`
