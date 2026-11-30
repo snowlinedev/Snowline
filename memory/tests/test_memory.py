@@ -705,3 +705,33 @@ def test_digest_entry_shape_pins_keys(db_session):
     assert set(entry.keys()) == {"name", "description", "scope"}
     assert entry["scope"] == "acme/widget"
     assert out["groups"][0]["kind"] == "user"
+
+
+def test_remember_create_only_refuses_an_existing_name(db_session):
+    """The public `remote` surface's `remember` (`create_only=True`): a new
+    name saves; an existing name is refused and left untouched — content AND
+    scope (main's upsert would replace it wholesale, which from the public door
+    is a delete). The name is compared after normalization."""
+    memory.remember(db_session, content="the original", name="remote-guard")
+    fresh = memory.remember(
+        db_session, content="brand new", name="remote-guard-new", create_only=True
+    )
+    assert fresh["created"] is True
+    with pytest.raises(memory.NameTakenError):
+        memory.remember(
+            db_session, content="overwritten", name="Remote Guard",
+            scope="other/thing", create_only=True,
+        )
+    kept = memory.recall(db_session, query="original")["memories"]
+    assert [(m["name"], m["content"], m["scope"]) for m in kept] == [
+        ("remote-guard", "the original", None)
+    ]
+
+
+def test_remember_create_only_may_reuse_a_forgotten_name(db_session):
+    memory.remember(db_session, content="gone soon", name="reusable")
+    memory.forget(db_session, "reusable")
+    row = memory.remember(
+        db_session, content="back again", name="reusable", create_only=True
+    )
+    assert row["content"] == "back again"

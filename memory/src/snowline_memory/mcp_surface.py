@@ -33,9 +33,12 @@ hardens into policy should graduate to a governance decision.\
 _SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
-# The tools the `remote` surface carries (decision e89078da): the reads plus
-# `remember`. `forget` is deliberately absent — a cloud agent may add or update
-# working memory but not delete it. An ALLOWLIST, so a tool added to `main`
+# The tools the `remote` surface carries (decision e89078da): the reads plus a
+# CREATE-ONLY `remember`. `forget` is absent, and `remember` there refuses a
+# name that already exists: main's upsert replaces a memory wholesale (content,
+# description, kind and scope, no prior version), so an overwrite from the
+# public door would be a delete — and a way to plant instructions in a memory
+# that tailnet sessions already trust. An ALLOWLIST, so a tool added to `main`
 # later stays off `remote` until it is named here.
 REMOTE_TOOLS = frozenset({"memory_digest", "recall", "list_memories", "remember"})
 
@@ -44,15 +47,17 @@ Snowline MEMORY, remote surface: durable cross-folder, cross-machine session \
 working context (conventions, gotchas, preferences, current focus). At session \
 start call `memory_digest()` for a bounded overview, then \
 `memory_digest(scope=...)` for a repo's index, then `recall` to pull bodies. \
-Save with `remember`. Deleting a memory is not available here.\
+`remember` saves a NEW memory; updating or deleting an existing one is not \
+available here.\
 """
 
 
 def build_remote_surface() -> FastMCP:
     """Build the `remote` FastMCP surface — what the PUBLIC remote front
     reaches, mounted at `/remote/mcp`: `main`'s tools cut down to
-    `REMOTE_TOOLS`. Fails loud if an allowlisted tool no longer exists (a
-    rename must not silently shrink the surface)."""
+    `REMOTE_TOOLS`, with `remember` replaced by a create-only variant. Fails
+    loud if an allowlisted tool no longer exists (a rename must not silently
+    shrink the surface)."""
     mcp = build_main_surface(
         name="snowline-memory-remote", instructions=_REMOTE_INSTRUCTIONS
     )
@@ -60,8 +65,46 @@ def build_remote_surface() -> FastMCP:
     missing = REMOTE_TOOLS - present
     if missing:
         raise RuntimeError(f"REMOTE_TOOLS names unknown tools: {sorted(missing)}")
-    for name in present - REMOTE_TOOLS:
-        mcp.remove_tool(name)
+    for tool_name in present - REMOTE_TOOLS:
+        mcp.remove_tool(tool_name)
+
+    def _remember_new_sync(content, name, description, kind, scope):
+        with session_scope() as session:
+            return memory.remember(
+                session,
+                content=content,
+                name=name,
+                description=description,
+                kind=kind,
+                scope=scope,
+                create_only=True,
+            )
+
+    mcp.remove_tool("remember")
+
+    @mcp.tool()
+    async def remember(
+        content: str,
+        name: str | None = None,
+        description: str | None = None,
+        kind: str | None = None,
+        scope: str | None = None,
+    ) -> dict:
+        """Save a NEW piece of durable working context for future sessions — a
+        convention, a gotcha, a user preference, a useful reference. Do NOT save
+        things the repo or git already record.
+
+        CREATE-ONLY on this surface: a `name` that already exists is refused
+        (pick a new name); existing memories cannot be updated or deleted from
+        here. A provided `name` is normalized to kebab-case; omit it to
+        generate one from the description/content. `kind` is one of
+        user/feedback/project/reference/gotcha (default `project`). `scope` is
+        an optional Snowline slug (`org` or `org/repo`); omit it for
+        portfolio-wide."""
+        return await anyio.to_thread.run_sync(
+            _remember_new_sync, content, name, description, kind, scope
+        )
+
     return mcp
 
 
