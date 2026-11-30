@@ -22,6 +22,7 @@ upstream is just a URL.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx
@@ -94,6 +95,50 @@ def _forward_response_headers(headers: httpx.Headers) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in _STRIP_RESPONSE_HEADERS}
 
 
+def _clip(value: object, limit: int = 120) -> str:
+    """A caller-supplied string made safe for one log line: repr'd (no raw
+    newlines/control characters) and clamped."""
+    text = str(value)
+    return repr(text if len(text) <= limit else text[: limit - 1] + "…")
+
+
+def _describe_caller(scope: Scope, headers, body: bytes | None) -> str:
+    """One log line saying WHO is calling: the OAuth client the token was
+    issued to, the User-Agent, and — from the JSON-RPC body — the method, the
+    tool name on `tools/call`, and the self-reported `clientInfo` on
+    `initialize`. Names only: never arguments, results or tokens. Everything
+    here except the OAuth client id is SELF-REPORTED by the caller — good for
+    telling products apart, not a security control."""
+    user = scope.get("user")
+    token = getattr(user, "access_token", None)
+    parts = [
+        f"client_id={_clip(getattr(token, 'client_id', None))}",
+        f"ua={_clip(headers.get('user-agent', ''))}",
+    ]
+    if body:
+        try:
+            msg = json.loads(body)
+        except ValueError:
+            msg = None
+        if isinstance(msg, dict):
+            method = msg.get("method")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method is not None:
+                parts.append(f"rpc={_clip(method, 60)}")
+            if method == "tools/call":
+                parts.append(f"tool={_clip(params.get('name'), 80)}")
+            if method == "initialize":
+                info = params.get("clientInfo")
+                if isinstance(info, dict):
+                    parts.append(
+                        f"client={_clip(info.get('name'), 80)}"
+                        f"/{_clip(info.get('version'), 40)}"
+                    )
+        elif isinstance(msg, list):
+            parts.append(f"rpc=batch[{len(msg)}]")
+    return " ".join(parts)
+
+
 class UpstreamProxy:
     """ASGI app that proxies one request to the fixed upstream URL.
 
@@ -128,6 +173,8 @@ class UpstreamProxy:
                     return
                 chunks.append(chunk)
             body = b"".join(chunks)
+
+        log.info("caller %s %s", method, _describe_caller(scope, request.headers, body))
 
         upstream_request = client.build_request(
             method,

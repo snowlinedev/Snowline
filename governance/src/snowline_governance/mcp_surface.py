@@ -80,13 +80,24 @@ writes exist only on the `main` surface.\
 """
 
 _REMOTE_INSTRUCTIONS = """\
-Snowline GOVERNANCE, remote (read-only) surface: the decision graph \
-(`list_decisions`, `applicable_decisions`, `get_decision`) and the artifact \
-graph of governing specs/plans/references (`applicable_artifacts`, \
-`get_artifact`, `governance_corpus_search`). `applicable_*` walk the scope tree \
-upward, halting at the first isolated ancestor. Nothing here writes: recording \
-or changing a decision or artifact happens on the tailnet `main` surface.\
+Snowline GOVERNANCE, remote surface: the decision graph (`list_decisions`, \
+`applicable_decisions`, `get_decision`) and the artifact graph of governing \
+specs/plans/references (`applicable_artifacts`, `get_artifact`, \
+`governance_corpus_search`). `applicable_*` walk the scope tree upward, halting \
+at the first isolated ancestor. The one write is `record_decision`, which only \
+ADDS a decision; superseding a decision or changing an artifact happens on the \
+tailnet `main` surface.\
 """
+
+# Caps on the remote `record_decision` (the public door): far above any real
+# decision, small enough that the door cannot be used to bloat the graph.
+REMOTE_DECISION_MAX = 4_000
+REMOTE_RATIONALE_MAX = 8_000
+# Appended to the rationale of every decision recorded through the remote
+# surface, so those decisions can be found and reviewed (`governance_corpus_search`
+# on this phrase). A text marker, not a column: `origin_source` is replication
+# provenance (NULL = locally authored) and must not be repurposed.
+REMOTE_DECISION_MARKER = "[Recorded through the Snowline remote surface]"
 
 # DNS-rebinding protection on the streamable-HTTP transport (the monolith's
 # default). Hosts/origins can be widened via env in a later increment if needed;
@@ -905,13 +916,16 @@ def build_remote_surface(
     (decision e89078da: a curated tool set before unattended cloud agents
     connect).
 
-    A THIRD FastMCP instance carrying ONLY the real-graph READ tools (the same
-    handlers `main` and `shadow` register, via `_register_read_tools`). No
-    write verb of any kind is registered — not the real writes, not the shadow
-    writes — so a cloud agent on this surface physically cannot mutate
-    governance. Like `shadow`, the absence is by construction: a tool added to
-    `main` later does NOT appear here unless it is added to the shared read
-    registration deliberately."""
+    A THIRD FastMCP instance carrying the real-graph READ tools (the same
+    handlers `main` and `shadow` register, via `_register_read_tools`) plus ONE
+    write: a narrowed `record_decision` that only ADDS a leaf — size-capped,
+    and marked in the rationale as recorded remotely (owner decision,
+    2026-11-29: Claude.ai must be able to record decisions). Nothing here can
+    change or retire an existing decision or artifact: `supersede_decision`,
+    every artifact write and the shadow writes are absent by construction, so
+    the worst a misled cloud agent can do is add a visible decision the owner
+    supersedes from `main`. A tool added to `main` later does NOT appear here
+    unless it is added deliberately."""
     client: ScopeClient = scope_client or HttpScopeClient()
     mclient: MilestoneClient = milestone_client or HttpMilestoneClient()
     mcp = FastMCP(
@@ -921,6 +935,58 @@ def build_remote_surface(
         instructions=_REMOTE_INSTRUCTIONS,
     )
     _register_read_tools(mcp, client, mclient)
+
+    def _record_decision_sync(scope: str, decision: str, rationale: str | None):
+        sc = client.resolve(scope)
+        if sc is None:
+            raise ScopeNotFoundError(f"no scope with slug {scope!r}")
+        marked = (
+            f"{rationale.strip()}\n\n{REMOTE_DECISION_MARKER}"
+            if rationale and rationale.strip()
+            else REMOTE_DECISION_MARKER
+        )
+        with session_scope() as session:
+            return decisions.record_decision(
+                session,
+                scope_slug=sc["slug"],
+                scope_id=sc["id"],
+                decision=decision,
+                rationale=marked,
+            )
+
+    @mcp.tool()
+    async def record_decision(
+        scope: str, decision: str, rationale: str | None = None
+    ) -> dict:
+        """Record a NEW design/planning decision against a scope (a Snowline
+        slug, `owner/repo`). Record one only when the user has actually made
+        the decision in this conversation; state it in their terms and put the
+        why in `rationale`.
+
+        This only ADDS a decision. It cannot change, replace or retire an
+        existing one (that is `supersede_decision`, on the tailnet `main`
+        surface only); if this decision overrides an earlier one, say so in the
+        rationale and name the earlier id. `decision` is at most 4,000
+        characters and `rationale` at most 8,000. The stored rationale is
+        marked as recorded through the remote surface.
+        """
+        if not decision or not decision.strip():
+            raise ValueError("decision must not be empty")
+        if len(decision) > REMOTE_DECISION_MAX:
+            raise ValueError(
+                f"decision is {len(decision)} characters; the remote surface "
+                f"accepts at most {REMOTE_DECISION_MAX}"
+            )
+        if rationale is not None and len(rationale) > REMOTE_RATIONALE_MAX:
+            raise ValueError(
+                f"rationale is {len(rationale)} characters; the remote surface "
+                f"accepts at most {REMOTE_RATIONALE_MAX}"
+            )
+        return await anyio.to_thread.run_sync(
+            _record_decision_sync, scope, decision.strip(), rationale
+        )
+
+    install_text_safe_pre_parse(mcp)
     return mcp
 
 

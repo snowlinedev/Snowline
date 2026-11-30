@@ -252,3 +252,41 @@ def test_codec_verify_rejects_non_ascii_and_non_object_payloads():
     # claim reads either.
     payload_b64 = _b64u_encode(b"[1, 2, 3]")
     assert codec.verify(f"{payload_b64}.{codec._sign(payload_b64)}") is None
+
+
+def test_caller_is_logged_by_name_without_arguments(caplog):
+    """One `caller` line per proxied request: OAuth client id, User-Agent, the
+    JSON-RPC method, the tool name on tools/call and clientInfo on initialize —
+    and never the arguments."""
+
+    async def run():
+        app = build_front()
+        async with front_client(app) as client:
+            grant = await full_grant(client)
+            headers = {
+                "Authorization": f"Bearer {grant['tokens']['access_token']}",
+                "User-Agent": "Some-Client/1.0\nforged line",
+            }
+            await client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"clientInfo": {"name": "claude-ai", "version": "0.1.0"}},
+            })
+            await client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "pm__briefing", "arguments": {"secret": "s3cr3t-arg"}},
+            })
+            await client.post("/mcp", headers=headers, content=b"not json")
+            return grant["registration"]["client_id"]
+
+    with caplog.at_level("INFO", logger="snowline_remote_front.proxy"):
+        client_id = anyio.run(run)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("caller ")]
+    assert len(lines) == 3
+    assert all(f"client_id='{client_id}'" in line for line in lines)
+    assert "rpc='initialize'" in lines[0] and "client='claude-ai'/'0.1.0'" in lines[0]
+    assert "rpc='tools/call'" in lines[1] and "tool='pm__briefing'" in lines[1]
+    assert "rpc=" not in lines[2]
+    joined = "\n".join(lines)
+    assert "s3cr3t-arg" not in joined
+    # A newline in a caller-supplied value cannot start a new log line.
+    assert all("\n" not in line for line in lines)
