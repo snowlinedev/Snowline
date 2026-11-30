@@ -224,12 +224,39 @@ def surfaces() -> tuple[str, ...]:
     return tuple(ordered)
 
 
+# Prefix on an allowlist that turns projection OFF for that surface, as in
+# ``remote=native:governance,memory,pm``.
+NATIVE_ONLY_PREFIX = "native:"
+
+
+class NativeOnlyAllowlist(frozenset):
+    """A plugin allowlist for a surface that must NEVER fall back to
+    projecting a plugin's `main` tools (``<surface>=native:<plugins>``).
+
+    On an ordinary allowlisted surface, a listed plugin with no native mapping
+    for the surface contributes its whole `main` tool set (projection, issue
+    #38). That is the wrong failure mode for a surface whose point is a CURATED
+    cut — e.g. `remote`, reached from the public internet: a plugin rolled back
+    to a manifest without its `remote` mapping, or a new plugin added to the
+    list, would silently put every write back on the public door. With this
+    marker such a plugin contributes NOTHING instead.
+
+    It is a `frozenset` subclass so every existing consumer of the allowlist
+    (membership, iteration, equality) is unchanged; only
+    `gateway.discover_upstreams` reads `native_only`."""
+
+    native_only = True
+
+
 def surface_plugins() -> dict[str, frozenset[str] | None]:
     """Per-surface plugin allowlists from `SNOWLINE_SURFACE_PLUGINS` (issue #36).
 
     Format: ``"main=*;core=governance,other"`` — ``;``-separated surface entries,
     each ``<surface>=<allowlist>``; the allowlist is ``*`` (every plugin) or a
     ``,``-separated list of plugin names. Whitespace around any token is ignored.
+    A list prefixed ``native:`` (``remote=native:governance,pm``) yields a
+    `NativeOnlyAllowlist`: the listed plugins contribute ONLY their native
+    mapping for that surface, never a projection of `main`.
 
     Returns a map ``surface -> allowlist`` where the value is ``None`` for ``*``
     (allow every plugin) or a `frozenset` of the allowed plugin names. A surface
@@ -285,6 +312,16 @@ def surface_plugins() -> dict[str, frozenset[str] | None]:
             raise ConfigError(
                 f"SNOWLINE_SURFACE_PLUGINS lists surface {name!r} more than once"
             )
+        native_only = allow.startswith(NATIVE_ONLY_PREFIX)
+        if native_only:
+            allow = allow[len(NATIVE_ONLY_PREFIX):].strip()
+            if allow == "*":
+                raise ConfigError(
+                    f"SNOWLINE_SURFACE_PLUGINS entry {entry!r} combines "
+                    f"'{NATIVE_ONLY_PREFIX}' with '*' — a native-only surface "
+                    f"needs an explicit plugin list (omit the entry entirely "
+                    f"for a purely manifest-driven surface)"
+                )
         if allow == "*":
             mapping[name] = None
             continue
@@ -309,7 +346,9 @@ def surface_plugins() -> dict[str, frozenset[str] | None]:
                     f"name rule), so this token could never match a registered "
                     f"plugin and would silently leave the surface empty"
                 )
-        mapping[name] = frozenset(tokens)
+        mapping[name] = (
+            NativeOnlyAllowlist(tokens) if native_only else frozenset(tokens)
+        )
     return mapping
 
 

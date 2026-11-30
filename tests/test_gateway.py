@@ -141,6 +141,44 @@ def test_allowlisted_surface_projects_root_surface_mapping():
     assert _GOV_SURFACES["/mcp"] == ROOT_SURFACE
 
 
+def test_native_only_allowlist_never_projects_main(caplog):
+    """A native-only surface (`remote=native:...`) fails CLOSED: a listed
+    plugin whose manifest maps nothing onto the surface contributes nothing —
+    its `main` tools are NOT projected — while a plugin with a native mapping
+    contributes exactly that. The skip is logged once, not per request."""
+    from snowline_platform.config import NativeOnlyAllowlist
+
+    reg = _registry(
+        # the real pre-curation shape: nothing maps `remote`
+        PluginManifest(
+            name="governance", base_url="http://gov", surfaces=_GOV_SURFACES
+        ),
+        PluginManifest(
+            name="pm",
+            base_url="http://pm",
+            surfaces={"/mcp": "main", "/remote/mcp": "remote"},
+        ),
+    )
+    allow = NativeOnlyAllowlist({"governance", "pm"})
+
+    with caplog.at_level("WARNING", logger="snowline_platform.gateway"):
+        first = discover_upstreams(reg, "remote", allow)
+        second = discover_upstreams(reg, "remote", allow)
+    assert [(u.plugin_name, u.plugin_path) for u in first] == [
+        ("pm", "/remote/mcp")
+    ]
+    assert second == first
+    skips = [r for r in caplog.records if "native-only" in r.getMessage()]
+    assert len(skips) == 1 and "governance" in skips[0].getMessage()
+
+    # The same registry on a PLAIN allowlist still projects (unchanged).
+    plain = discover_upstreams(reg, "remote", frozenset({"governance", "pm"}))
+    assert [(u.plugin_name, u.plugin_path) for u in plain] == [
+        ("governance", "/mcp"),
+        ("pm", "/remote/mcp"),
+    ]
+
+
 def test_allowlisted_plugin_with_native_mapping_prefers_it():
     """A plugin that DOES declare a native mapping for the allowlisted surface
     keeps it — projection is the fallback, not an override — and its main

@@ -69,6 +69,10 @@ from snowline_platform.registry import PluginRegistry, PluginStatus
 
 log = logging.getLogger("snowline_platform.gateway")
 
+# (plugin, surface) pairs already warned about in `discover_upstreams`'
+# native-only skip, so the per-request discovery logs each once per process.
+_native_only_skips_logged: set[tuple[str, str]] = set()
+
 _T = TypeVar("_T")
 
 # Composed server INSTRUCTIONS (issue #251). Each plugin's MCP `instructions`
@@ -341,7 +345,14 @@ def discover_upstreams(
     with neither mapping contributes nothing. A surface WITHOUT an allowlist
     (``None``) keeps pure manifest-driven semantics, unchanged — projection is
     strictly a property of the explicit allowlist, so ``main`` tools can never
-    leak onto e.g. ``shadow``."""
+    leak onto e.g. ``shadow``.
+
+    **Native-only surfaces:** when `allowlist` is a
+    `config.NativeOnlyAllowlist` (``<surface>=native:<plugins>``) projection is
+    OFF — an allowlisted plugin without a native mapping contributes nothing
+    (logged once). For a surface whose point is a curated cut (the public
+    `remote` surface), so a missing mapping fails CLOSED instead of exposing
+    the plugin's whole `main`."""
     upstreams: list[Upstream] = []
     # Track the path already accepted for each (plugin, surface) so a second path
     # onto the same surface is rejected with a warning (issue #22). We sort each
@@ -369,6 +380,23 @@ def discover_upstreams(
         # allowlist-less surfaces (pure manifest-driven semantics, unchanged).
         target = surface
         if allowlist is not None and surface not in surface_map.values():
+            if getattr(allowlist, "native_only", False):
+                # A native-only surface (`<surface>=native:<plugins>`) never
+                # projects: a listed plugin without its own mapping for the
+                # surface contributes NOTHING, rather than its whole `main`
+                # tool set. Said once per (plugin, surface) — discovery runs on
+                # every request.
+                if (manifest.name, surface) not in _native_only_skips_logged:
+                    _native_only_skips_logged.add((manifest.name, surface))
+                    log.warning(
+                        "gateway: plugin %r is allowlisted on native-only "
+                        "surface %r but its manifest maps nothing onto it — "
+                        "it contributes no tools there (its `main` tools are "
+                        "NOT projected)",
+                        manifest.name,
+                        surface,
+                    )
+                continue
             target = ROOT_SURFACE
         for plugin_path in sorted(surface_map):
             if surface_map[plugin_path] != target:

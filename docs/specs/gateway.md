@@ -111,6 +111,17 @@ aggregates), not a new model.
   manifest-driven, byte-for-byte the pre-allowlist behavior — so `main` tools
   can never leak onto an isolation surface like `shadow`. Projection is
   strictly a property of the explicit allowlist.
+- **Native-only surfaces — `<surface>=native:<plugins>` turns projection
+  OFF.** Projection is the right fallback for an operator-composed surface
+  like `core`, and the wrong one for a surface whose point is a CURATED cut:
+  `remote` is reached from the public internet, and each plugin serves a
+  reduced tool set on its own `/remote/mcp`. With plain
+  `remote=governance,memory,pm`, a plugin rolled back to a manifest without
+  that mapping — or a new plugin added to the list — would silently contribute
+  its whole `main` (every write). With
+  `remote=native:governance,memory,pm`, a listed plugin with no native mapping
+  for the surface contributes NOTHING (a warning is logged once per plugin and
+  surface). `native:*` is a config error.
 - **Interplay with `SNOWLINE_SURFACES` — list a constrained surface in BOTH
   envs.** `SNOWLINE_SURFACES` alone decides the mounted set; there is NO
   auto-include of allowlist-named surfaces. An allowlist naming an unmounted
