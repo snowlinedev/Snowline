@@ -142,6 +142,17 @@ Result: `http://<host>:8850/core/mcp` serves governance-without-PM — governanc
 projected `main` tools — over the tailnet while `/mcp` stays the full composed
 daily driver.
 
+### Surface doors (a listener per constrained surface)
+
+`SNOWLINE_SURFACE_DOORS="remote=<host>:<port>"` (`;`-separated) opens an extra
+listener in the platform process that answers ONLY that surface's MCP route
+(`/<surface>/mcp`, with or without the trailing slash) and 404s everything
+else, before the app is touched. It exists so a network rule can admit a node
+to one curated surface: the main listener serves every surface, so a port-level
+rule naming it admits the node to all of them. The surface must be mounted and
+cannot be the root surface; a bad value fails boot. A door that cannot bind is
+logged and skipped (the main listener is unaffected).
+
 ## 2b. Composed server instructions
 
 A plugin's MCP server `instructions` (its cross-tool conventions, injected into

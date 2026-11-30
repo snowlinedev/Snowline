@@ -124,10 +124,29 @@ OAuth client id, the `User-Agent`, the JSON-RPC method, the tool name on
 but the client id is self-reported, so use it to tell products apart, not as a
 security control.
 
-## 4. Tailscale ACL — scope `tag:remote-front` to the gateway port ONLY
+### 3a. Give the front its own port (a surface door)
+
+The gateway's main port (8850) serves every surface, the dashboard and the
+admin routes. If the front's Tailscale grant names that port, a compromised
+front reaches `main` just by asking for `/mcp`: the curated `remote` cut is
+then only a URL convention. Open a **surface door** instead, a second listener
+in the platform process that answers only `/remote/mcp` and 404s everything
+else:
+
+```sh
+# platform env on the primary, then restart the platform
+SNOWLINE_SURFACE_DOORS="remote=<primary-tailnet-ip>:8851"
+```
+
+Then `REMOTE_FRONT_UPSTREAM` is `http://<primary>.<tailnet>.ts.net:8851/remote/mcp/`
+and the §4 grant names port **8851**, not 8850. A door that cannot bind is
+logged as an error and skipped; the main port keeps working and the front
+returns 502 until the next restart.
+
+## 4. Tailscale ACL — scope `tag:remote-front` to the remote door's port ONLY
 
 **Required companion change.** In the Tailscale admin console ACL, define the tag
-and grant it access to *only* the primary's gateway port. This is what makes a
+and grant it access to *only* the remote door's port (§3a). This is what makes a
 compromised fly app able to reach exactly one port on one host.
 
 ```jsonc
@@ -141,14 +160,14 @@ compromised fly app able to reach exactly one port on one host.
   "acls": [
     // ... your existing rules (your own machines keep their access) ...
 
-    // The remote front may reach ONLY the primary's gateway port. Replace
-    // PRIMARY-HOST with the primary's tailnet name/IP and 8850 with your
-    // gateway port. No other host, no other port — not SSH, not the plugin
+    // The remote front may reach ONLY the remote door's port (§3a). Replace
+    // PRIMARY-HOST with the primary's tailnet name/IP and 8851 with your
+    // door port — NOT the main gateway port, which serves every surface. No other host, no other port — not SSH, not the plugin
     // ports, not the DB.
     {
       "action": "accept",
       "src": ["tag:remote-front"],
-      "dst": ["PRIMARY-HOST:8850"]
+      "dst": ["PRIMARY-HOST:8851"]
     }
   ],
 
@@ -159,8 +178,9 @@ compromised fly app able to reach exactly one port on one host.
 
 > **ACL test (issue #120 acceptance):** from the running fly machine
 > (`fly ssh console`) confirm the gateway port is reachable AND that any other
-> host/port is refused — e.g. `curl -sS http://PRIMARY-HOST:8850/... ` succeeds
-> while `curl` to the primary's SSH port or a plugin port hangs/refuses. If a
+> host/port is refused — e.g. `curl -sS http://PRIMARY-HOST:8851/remote/mcp/`
+> answers, `http://PRIMARY-HOST:8851/mcp/` is a 404, and `curl` to the main
+> gateway port (8850), SSH or a plugin port hangs/refuses. If a
 > second host/port is reachable, the ACL is too wide — fix it before exposing the
 > connector.
 
