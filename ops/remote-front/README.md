@@ -27,7 +27,7 @@ against a mock upstream. **fly.io + tailscale are DEPLOY artifacts only**
 uv run --package snowline-remote-front python -m pytest ops/remote-front/tests
 # or serve it (env from env.example):
 REMOTE_FRONT_ISSUER_URL=http://localhost:8080 \
-REMOTE_FRONT_UPSTREAM=http://127.0.0.1:8850/remote/mcp \
+REMOTE_FRONT_UPSTREAM=http://127.0.0.1:8850/remote/mcp/ \
 REMOTE_FRONT_OWNER_PASSWORD=dev \
 uv run snowline-remote-front
 ```

@@ -18,6 +18,7 @@ from ._helpers import (
     RESOURCE,
     authorize_to_code,
     authorize_to_txn,
+    build_config,
     build_front,
     front_client,
     full_grant,
@@ -292,3 +293,51 @@ def test_login_losing_the_txn_mid_submit_is_the_expired_page_not_500():
     resp = anyio.run(_login_post_losing_the_txn, app)
     assert resp.status_code == 400
     assert "expired" in resp.text
+
+
+# --- optional owner username (REMOTE_FRONT_OWNER_USERNAME) ------------------
+
+
+async def _login_with(app, **fields):
+    async with front_client(app) as client:
+        reg = await register_client(client)
+        _verifier, challenge = pkce_pair()
+        txn = await authorize_to_txn(
+            client, client_id=reg["client_id"], challenge=challenge
+        )
+        page = await client.get("/login", params={"txn": txn})
+        post = await client.post("/login", data={"txn": txn, **fields})
+        return page, post
+
+
+def test_login_is_password_only_when_no_username_is_configured():
+    page, post = anyio.run(
+        lambda: _login_with(build_front(), password=OWNER_PASSWORD)
+    )
+    assert 'name="username"' not in page.text
+    assert post.status_code == 302
+
+
+def test_login_requires_the_configured_username(no_login_delay):
+    def front():
+        return build_front(config=build_config(owner_username="sean"))
+
+    page, ok = anyio.run(
+        lambda: _login_with(front(), username="sean", password=OWNER_PASSWORD)
+    )
+    assert 'name="username"' in page.text
+    assert ok.status_code == 302
+
+    # Right password, wrong / missing username: refused, and with the SAME
+    # message a wrong password gets (the page never says which was wrong).
+    _, wrong_user = anyio.run(
+        lambda: _login_with(front(), username="mallory", password=OWNER_PASSWORD)
+    )
+    _, no_user = anyio.run(lambda: _login_with(front(), password=OWNER_PASSWORD))
+    _, wrong_pass = anyio.run(
+        lambda: _login_with(front(), username="sean", password="wrong")
+    )
+    for resp in (wrong_user, no_user, wrong_pass):
+        assert resp.status_code == 401
+        assert "Incorrect credential." in resp.text
+        assert 'name="username"' in resp.text
