@@ -159,7 +159,7 @@ def clean_db(migrated_db):
                 "decision_concurrences, replication_lww_registers, "
                 "replication_subscriptions, replication_outbox, "
                 "replication_stream_counters, replication_inbound_streams, "
-                "replication_parked_events "
+                "replication_parked_events, remote_decision_reviews "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -397,7 +397,7 @@ _REPL_TABLES = (
     "decision_concurrences, replication_lww_registers, "
     "replication_subscriptions, replication_outbox, "
     "replication_stream_counters, replication_inbound_streams, "
-    "replication_parked_events"
+    "replication_parked_events, remote_decision_reviews"
 )
 
 

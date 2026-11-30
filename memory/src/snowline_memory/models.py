@@ -101,3 +101,28 @@ class Memory(Base):
     search_vector: Mapped[str | None] = mapped_column(
         TSVECTOR, Computed(TSVECTOR_EXPR, persisted=True), nullable=True
     )
+
+
+class RemoteMemoryReview(Base):
+    """The owner-review state of a memory saved through the PUBLIC `remote`
+    surface (work item 4a5c16d8). A remote `remember` lands `unconfirmed`;
+    every read flags it until the owner confirms it from the tailnet `main`
+    surface (`confirm_remote_memory`) or rejects it (`reject_remote_memory`,
+    which forgets the memory and drops this row).
+
+    A LOCAL side table keyed by the register `name` — deliberately NOT a column
+    on `memories` and NOT part of any replication payload: the review is this
+    instance's owner judgment about a write that arrived through this
+    instance's public door, and the replicated register contract stays
+    unchanged. A replicated `memory.set` for the name leaves the row alone."""
+
+    __tablename__ = "remote_memory_reviews"
+
+    name: Mapped[str] = mapped_column(String, primary_key=True)
+    # `unconfirmed` | `confirmed` (a rejected memory is forgotten and its row
+    # deleted, so there is no `rejected` state here).
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

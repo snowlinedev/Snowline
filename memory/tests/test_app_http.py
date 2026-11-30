@@ -53,7 +53,7 @@ async def _list_tools(app, route: str) -> list[str]:
 
 def test_main_surface_served_at_mcp():
     """A real client reaches the memory surface at exactly `/mcp` (the manifest
-    path) and sees all five memory tools."""
+    path) and sees the five memory tools plus the three owner-review tools."""
     names = anyio.run(_list_tools, _app(), "/mcp")
     assert set(names) == {
         "remember",
@@ -61,7 +61,17 @@ def test_main_surface_served_at_mcp():
         "memory_digest",
         "list_memories",
         "forget",
+        "list_unconfirmed_remote_memories",
+        "confirm_remote_memory",
+        "reject_remote_memory",
     }
+
+
+REVIEW_TOOLS = (
+    "list_unconfirmed_remote_memories",
+    "confirm_remote_memory",
+    "reject_remote_memory",
+)
 
 
 def test_remote_surface_served_at_remote_mcp_without_forget():
@@ -70,7 +80,13 @@ def test_remote_surface_served_at_remote_mcp_without_forget():
     exact set so a new `main` tool never reaches the public door by accident."""
     names = anyio.run(_list_tools, _app(), "/remote/mcp")
     assert names == ["list_memories", "memory_digest", "recall", "remember"]
-    assert "forget" in anyio.run(_list_tools, _app(), "/mcp")
+    main = anyio.run(_list_tools, _app(), "/mcp")
+    # The owner-review tools are main-only: the public door must never be able
+    # to confirm (or reject) its own writes.
+    for review_tool in REVIEW_TOOLS:
+        assert review_tool in main
+        assert review_tool not in names
+    assert "forget" in main
 
 
 def test_remote_surface_fails_loud_on_an_unknown_allowlisted_tool(monkeypatch):

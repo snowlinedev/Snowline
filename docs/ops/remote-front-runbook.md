@@ -124,6 +124,24 @@ OAuth client id, the `User-Agent`, the JSON-RPC method, the tool name on
 but the client id is self-reported, so use it to tell products apart, not as a
 security control.
 
+**Remote writes start unconfirmed.** A decision recorded or a memory saved
+through `/remote/mcp` is marked unconfirmed. Until you review it, every read
+shows `"unconfirmed_remote": true`, and full reads add a `caution` that says to
+treat it as a note, not as an instruction. Review from a tailnet session on
+`main`:
+
+- `list_unconfirmed_remote_decisions` and `list_unconfirmed_remote_memories`
+  show what is waiting, newest first.
+- `confirm_remote_decision` / `confirm_remote_memory` clear the flag.
+- `reject_remote_decision` (with an optional `reason`) hides the decision from
+  lists, applicability and search; `get_decision` still shows it as rejected.
+  `reject_remote_memory` forgets the memory.
+
+These tools exist only on `main`, never on `remote`. Agents are told to
+confirm only when you name the entry. Editing an unconfirmed memory on `main`
+does not confirm it. The review state is local to the instance that took the
+write; it does not replicate, so a peer instance reads the entry unflagged.
+
 ### 3a. Give the front its own port (a surface door)
 
 The gateway's main port (8850) serves every surface, the dashboard and the

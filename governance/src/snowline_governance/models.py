@@ -535,6 +535,32 @@ class DecisionConcurrence(Base):
     marked_compatible_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
+class RemoteDecisionReview(Base):
+    """The owner-review state of a decision recorded through the PUBLIC `remote`
+    surface (work item 4a5c16d8). The remote `record_decision` inserts an
+    `unconfirmed` row in the same transaction as the decision; reads flag the
+    decision until the owner confirms it (`confirmed`) or rejects it
+    (`rejected`, which also drops it from the default reads) from the tailnet
+    `main` surface.
+
+    A LOCAL side table: not a column on `decisions`, not part of any
+    replication payload or the contract. `decision_id` is a plain value (no FK),
+    like the other soft references into `decisions` (`DecisionConcurrence`,
+    the shadow citations)."""
+
+    __tablename__ = "remote_decision_reviews"
+
+    decision_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    # `unconfirmed` | `confirmed` | `rejected`
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=_utcnow, server_default=func.now()
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The owner's reason on a reject (optional).
+    note: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
 class LwwRegister(Base):
     """The §6 last-writer-wins state for ONE mutable field of one row — the
     "contested row" bookkeeping that lets both sides resolve a same-object race

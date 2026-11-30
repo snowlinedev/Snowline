@@ -42,6 +42,11 @@ def test_main_surface_exposes_the_decision_and_artifact_tools():
         # §6.1's second reconciliation path — mark a false-positive pair
         # compatible so both decisions stand (replication-continuity, #97).
         "mark_decisions_compatible",
+        # owner review of remote-surface decisions (work item 4a5c16d8) —
+        # main-only, never on remote or shadow.
+        "list_unconfirmed_remote_decisions",
+        "confirm_remote_decision",
+        "reject_remote_decision",
         "get_decision",
         "list_decisions",
         "applicable_decisions",
