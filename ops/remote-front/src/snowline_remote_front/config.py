@@ -8,6 +8,7 @@ and the upstream/issuer URLs as ordinary env + `fly secrets` — see the runbook
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import secrets
@@ -66,6 +67,27 @@ def _parse_hosts(raw: str) -> frozenset[str] | None:
     return frozenset(hosts)
 
 
+def _parse_cidrs(
+    raw: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None:
+    """Comma-separated CIDR ranges (or single addresses) -> networks;
+    blank/unset -> None (no restriction). A malformed entry is a config error:
+    a typo must not silently become "nobody" or "everybody"."""
+    entries = [e.strip() for e in raw.split(",") if e.strip()]
+    if not entries:
+        return None
+    networks = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=True))
+        except ValueError as exc:
+            raise ConfigError(
+                f"REMOTE_FRONT_ALLOWED_SOURCE_CIDRS entry {entry!r} is not a "
+                f"valid CIDR range ({exc})"
+            ) from None
+    return tuple(networks)
+
+
 @dataclass(frozen=True)
 class Config:
     # The public OAuth issuer / authorization-server base URL, fly-terminated
@@ -108,6 +130,18 @@ class Config:
     # redirect URI. Listed hosts must use https; listing `localhost` also
     # admits http loopback redirects (CLI clients).
     allowed_redirect_hosts: frozenset[str] | None = None
+    # Source address ranges allowed to call the machine-to-machine endpoints
+    # (the MCP resource, /token, /register, /revoke) —
+    # REMOTE_FRONT_ALLOWED_SOURCE_CIDRS, comma-separated CIDRs. None (unset)
+    # = no restriction. /authorize, /login and discovery are never restricted
+    # (the owner's browser reaches them). See source_ip.py.
+    allowed_source_networks: (
+        tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None
+    ) = None
+    # Header carrying the real client address when a trusted proxy fronts the
+    # app (REMOTE_FRONT_CLIENT_IP_HEADER; fly.io: Fly-Client-IP). Unset → the
+    # socket peer. Only name a header the proxy itself sets.
+    client_ip_header: str | None = None
 
     @property
     def resource_path(self) -> str:
@@ -163,4 +197,9 @@ class Config:
             max_clients=int(
                 env.get("REMOTE_FRONT_MAX_CLIENTS") or DEFAULT_MAX_CLIENTS
             ),
+            allowed_source_networks=_parse_cidrs(
+                env.get("REMOTE_FRONT_ALLOWED_SOURCE_CIDRS", "")
+            ),
+            client_ip_header=env.get("REMOTE_FRONT_CLIENT_IP_HEADER", "").strip()
+            or None,
         )

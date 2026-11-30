@@ -39,6 +39,7 @@ from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOption
 from snowline_remote_front.config import Config
 from snowline_remote_front.login import login_routes
 from snowline_remote_front.provider import RemoteFrontProvider
+from snowline_remote_front.source_ip import SourceIPAllowlist
 from snowline_remote_front.proxy import UpstreamProxy, build_upstream_client
 from snowline_remote_front.store import InMemoryStore, SqliteStore, Store
 from snowline_remote_front.tokens import AccessTokenCodec
@@ -137,9 +138,26 @@ def create_app(
             if upstream_client is None:
                 await app.state.upstream_client.aclose()
 
+    middleware = [Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(verifier))]
+    if config.allowed_source_networks is not None:
+        # Outermost, so an off-list caller is refused before token
+        # verification, registration or any upstream work. Browser-facing
+        # /authorize + /login and the discovery metadata stay open.
+        middleware.insert(
+            0,
+            Middleware(
+                SourceIPAllowlist,
+                networks=config.allowed_source_networks,
+                guarded_paths=frozenset(
+                    {config.resource_path, "/token", "/register", "/revoke"}
+                ),
+                client_ip_header=config.client_ip_header,
+            ),
+        )
+
     app = Starlette(
         routes=routes,
-        middleware=[Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(verifier))],
+        middleware=middleware,
         lifespan=lifespan,
     )
     # Expose for tests + set the injected upstream client eagerly: httpx's
