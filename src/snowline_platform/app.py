@@ -9,6 +9,8 @@ this registry.
 
 from __future__ import annotations
 
+import os
+
 import asyncio
 import logging
 import re
@@ -35,12 +37,14 @@ from snowline_platform import (
 from snowline_platform.db import session_scope
 from snowline_platform.gateway import UpstreamConnector
 from snowline_platform.gateway_app import (
+    ROOT_SURFACE,
     build_platform_tools_mount,
     build_surface_mounts,
     gateway_lifespan,
     mount_gateway,
 )
 from snowline_platform.health import health_poll_loop
+from snowline_platform.surface_doors import parse_surface_doors, surface_doors_lifespan
 from snowline_platform.release import autocut_host
 from starlette.routing import Mount, Route
 
@@ -142,6 +146,7 @@ async def _lifespan(app: FastAPI):
         async with (
             gateway_lifespan(app.state.gateway_mounts),
             _startup_grace_lifespan(app),
+            surface_doors_lifespan(app, getattr(app.state, "surface_doors", ())),
         ):
             # The registry is in-memory, so a restart boots it with ONLY the
             # platform self-entry (seeded in create_app, decision 0503fff0) and
@@ -336,6 +341,14 @@ def create_app(
             f"is the platform's own tool-app route (/platform/mcp), and 'via' "
             f"is the replication proxy (/via/<plugin>/…, decision 0b8390f7)"
         )
+
+    # Surface doors (surface_doors.py): extra listeners that each serve ONE
+    # constrained surface, parsed here so a bad value kills boot.
+    app.state.surface_doors = parse_surface_doors(
+        os.environ.get("SNOWLINE_SURFACE_DOORS", ""),
+        config.surfaces(),
+        ROOT_SURFACE,
+    )
 
     # The gateway: aggregate registered plugins' MCP surfaces onto the platform's
     # named surfaces and mount each as a streamable-HTTP endpoint (e.g. /mcp,
