@@ -61,6 +61,16 @@ Edit `fly.toml`: set `app`, `primary_region`, `REMOTE_FRONT_ISSUER_URL` (must be
 your app's `https://<app>.fly.dev`), and `REMOTE_FRONT_UPSTREAM` (the primary's
 tailnet surface, §3). Everything non-secret lives in `[env]`.
 
+**Restrict who can register.** `REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS` (in
+`[env]`, comma-separated bare hostnames) limits dynamic client registration to
+clients whose redirect URIs are all on the list — exact hostname match, https
+required. Unset, anyone on the internet can register a client and reach the
+login page. Claude.ai's connector redirects to
+`https://claude.ai/api/mcp/auth_callback`, so the deployed value is
+`claude.ai,claude.com`. Listing `localhost` also admits http loopback redirects
+(CLI clients). A client already stored whose redirect host is no longer listed
+stops working: add the host before connecting a new kind of client.
+
 ## 3. The exposed surface is CONFIG — compose a `remote` surface on the primary
 
 Do **not** point the front at `main`. Claude.ai conversations ingest untrusted

@@ -82,6 +82,7 @@ class RemoteFrontProvider(
         refresh_ttl: int,
         canonical_resource: str,
         max_clients: int,
+        allowed_redirect_hosts: frozenset[str] | None = None,
     ) -> None:
         self._store = store
         self._codec = codec
@@ -94,6 +95,7 @@ class RemoteFrontProvider(
         # minted for any other resource never authenticates here.
         self._canonical_resource = canonical_resource
         self._max_clients = max_clients
+        self._allowed_redirect_hosts = allowed_redirect_hosts
         # Pending authorizations awaiting the /login step, keyed by an opaque
         # transaction id. In-memory ONLY: an in-flight authorization is a live
         # session (issue #120 "lose nothing but live sessions on restart") — if
@@ -103,10 +105,51 @@ class RemoteFrontProvider(
 
     # --- Dynamic client registration (RFC 7591) --------------------------------
 
+    def _redirects_allowed(self, client: OAuthClientInformationFull) -> bool:
+        """True when EVERY redirect URI of `client` is on the configured host
+        allowlist (or no allowlist is configured). A listed host must be
+        reached over https; listing `localhost` admits http loopback redirects
+        (`localhost` / `127.0.0.1` / `[::1]`, any port) for CLI clients. The
+        match is on the exact hostname — no subdomain or suffix matching, so
+        `claude.ai.evil.example` never passes for `claude.ai`."""
+        allowed = self._allowed_redirect_hosts
+        if allowed is None:
+            return True
+        uris = client.redirect_uris or []
+        if not uris:
+            return False
+        for uri in uris:
+            parsed = urlparse(str(uri))
+            host = (parsed.hostname or "").lower()
+            if host in ("localhost", "127.0.0.1", "::1"):
+                if "localhost" in allowed and parsed.scheme in ("http", "https"):
+                    continue
+                return False
+            if parsed.scheme != "https" or host not in allowed:
+                return False
+        return True
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        return self._store.get_client(client_id)
+        client = self._store.get_client(client_id)
+        # A client stored BEFORE the allowlist was set (or tightened) must not
+        # keep working: to /authorize and /token it simply does not exist.
+        if client is not None and not self._redirects_allowed(client):
+            return None
+        return client
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        # Refuse a redirect host that is not on the allowlist BEFORE touching
+        # the store: an unlisted client must not evict anything or take a slot.
+        if not self._redirects_allowed(client_info):
+            log.warning(
+                "remote-front: client registration refused — redirect host not "
+                "allowed: %s",
+                [urlparse(str(u)).netloc for u in (client_info.redirect_uris or [])],
+            )
+            raise RegistrationError(
+                error="invalid_redirect_uri",
+                error_description="redirect host is not allowed to register here",
+            )
         # Cap stored registrations (disk-fill DoS guard for open DCR): make room
         # by evicting the oldest client with NO live refresh token; if every
         # stored client has a live token (the cap is genuinely full of active

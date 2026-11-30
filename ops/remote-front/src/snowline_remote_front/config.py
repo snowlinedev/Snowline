@@ -49,6 +49,23 @@ DEFAULT_UPSTREAM_CONNECT_TIMEOUT = 10.0
 DEFAULT_MAX_CLIENTS = 256
 
 
+def _parse_hosts(raw: str) -> frozenset[str] | None:
+    """Comma-separated hostnames -> a lowercase set; blank/unset -> None (no
+    restriction). A value with a scheme, path or port is a config error: the
+    list is HOSTS, and a silently-never-matching entry would lock every client
+    out."""
+    hosts = [h.strip().lower() for h in raw.split(",") if h.strip()]
+    if not hosts:
+        return None
+    for host in hosts:
+        if any(ch in host for ch in "/:@ "):
+            raise ConfigError(
+                f"REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS entry {host!r} must be a "
+                "bare hostname (no scheme, port or path)"
+            )
+    return frozenset(hosts)
+
+
 @dataclass(frozen=True)
 class Config:
     # The public OAuth issuer / authorization-server base URL, fly-terminated
@@ -85,6 +102,12 @@ class Config:
     store_path: str | None = None
     # Cap on stored DCR client registrations (see DEFAULT_MAX_CLIENTS).
     max_clients: int = DEFAULT_MAX_CLIENTS
+    # Redirect HOSTS allowed to register / use an OAuth client
+    # (REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS, comma-separated, e.g.
+    # "claude.ai,claude.com"). None (unset) keeps registration open to any
+    # redirect URI. Listed hosts must use https; listing `localhost` also
+    # admits http loopback redirects (CLI clients).
+    allowed_redirect_hosts: frozenset[str] | None = None
 
     @property
     def resource_path(self) -> str:
@@ -134,6 +157,9 @@ class Config:
                 or DEFAULT_UPSTREAM_CONNECT_TIMEOUT
             ),
             store_path=env.get("REMOTE_FRONT_STORE_PATH", "").strip() or None,
+            allowed_redirect_hosts=_parse_hosts(
+                env.get("REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS", "")
+            ),
             max_clients=int(
                 env.get("REMOTE_FRONT_MAX_CLIENTS") or DEFAULT_MAX_CLIENTS
             ),
