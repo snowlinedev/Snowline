@@ -62,10 +62,18 @@ _PAGE = """<!doctype html>
   {error}
   <form method="post" action="/login">
     <input type="hidden" name="txn" value="{txn}">
-    <input type="password" name="password" placeholder="Resource-owner credential" autofocus autocomplete="current-password">
+    {username_field}<input type="password" name="password" placeholder="Resource-owner credential" {password_autofocus}autocomplete="current-password">
     <button type="submit">Authorize</button>
   </form>
 </body></html>"""
+
+# Rendered only when an owner username is configured
+# (REMOTE_FRONT_OWNER_USERNAME); without one the form is password-only.
+_USERNAME_FIELD = (
+    '<input type="text" name="username" placeholder="Username" autofocus '
+    'autocomplete="username" autocapitalize="none" spellcheck="false" '
+    'style="margin-bottom: .5rem">\n    '
+)
 
 _WHO = """<div class="who">
   <div><strong>Requesting client:</strong> {client_name}</div>
@@ -82,6 +90,7 @@ def _render(
     context: dict[str, str] | None = None,
     error: str | None = None,
     status: int = 200,
+    ask_username: bool = False,
 ) -> HTMLResponse:
     error_html = f'<p class="err">{html.escape(error)}</p>' if error else ""
     who_html = ""
@@ -94,7 +103,13 @@ def _render(
             redirect_host=html.escape(context["redirect_host"]),
         )
     return HTMLResponse(
-        _PAGE.format(txn=html.escape(txn), who=who_html, error=error_html),
+        _PAGE.format(
+            txn=html.escape(txn),
+            who=who_html,
+            error=error_html,
+            username_field=_USERNAME_FIELD if ask_username else "",
+            password_autofocus="" if ask_username else "autofocus ",
+        ),
         status_code=status,
     )
 
@@ -128,17 +143,25 @@ class _FailureThrottle:
 
 
 def login_routes(
-    provider: RemoteFrontProvider, owner_password: str
+    provider: RemoteFrontProvider,
+    owner_password: str,
+    owner_username: str | None = None,
 ) -> list[Route]:
+    """`owner_username`, when set, adds a username field that must ALSO match
+    (REMOTE_FRONT_OWNER_USERNAME). A wrong username and a wrong password fail
+    identically — same message, same attempt count, same delay — so the page
+    never reveals which of the two was wrong."""
     throttle = _FailureThrottle()
     owner_password_bytes = owner_password.encode("utf-8")
+    ask_username = owner_username is not None
+    owner_username_bytes = (owner_username or "").encode("utf-8")
 
     async def login_get(request: Request) -> Response:
         txn = request.query_params.get("txn", "")
         context = provider.pending_login(txn) if txn else None
         if context is None:
             return _render("", error=_EXPIRED, status=400)
-        return _render(txn, context=context)
+        return _render(txn, context=context, ask_username=ask_username)
 
     async def login_post(request: Request) -> Response:
         form = await request.form()
@@ -150,13 +173,26 @@ def login_routes(
         # Constant-time compare over UTF-8 BYTES (compare_digest raises
         # TypeError on non-ASCII str) so a wrong password can't be timing-probed
         # and a non-ASCII guess can't 500.
-        if not hmac.compare_digest(password.encode("utf-8"), owner_password_bytes):
+        password_ok = hmac.compare_digest(
+            password.encode("utf-8"), owner_password_bytes
+        )
+        # Both comparisons always run (no short-circuit), so timing doesn't
+        # tell a wrong username from a wrong password.
+        username = str(form.get("username", "")).strip()
+        username_ok = hmac.compare_digest(
+            username.encode("utf-8"), owner_username_bytes
+        )
+        if not (password_ok and (username_ok or not ask_username)):
             still_usable = provider.fail_login(txn)
             await throttle.on_failure()
             if not still_usable:
                 return _render("", error=_CONSUMED, status=400)
             return _render(
-                txn, context=context, error="Incorrect credential.", status=401
+                txn,
+                context=context,
+                error="Incorrect credential.",
+                status=401,
+                ask_username=ask_username,
             )
         throttle.on_success()
         try:

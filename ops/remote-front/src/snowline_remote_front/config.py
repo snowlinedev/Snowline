@@ -71,6 +71,8 @@ class Config:
     # signing key doesn't force a re-auth: a stale access token 401s, the client
     # refreshes, and gets a token under the new key).
     signing_key: str
+    # Optional username the /login step ALSO requires (unset → password-only).
+    owner_username: str | None = None
     subject: str = DEFAULT_SUBJECT
     access_ttl: int = DEFAULT_ACCESS_TTL
     refresh_ttl: int = DEFAULT_REFRESH_TTL
@@ -123,6 +125,7 @@ class Config:
             upstream_url=upstream,
             owner_password=owner_password,
             signing_key=signing_key,
+            owner_username=env.get("REMOTE_FRONT_OWNER_USERNAME", "").strip() or None,
             subject=env.get("REMOTE_FRONT_SUBJECT", "").strip() or DEFAULT_SUBJECT,
             access_ttl=int(env.get("REMOTE_FRONT_ACCESS_TTL") or DEFAULT_ACCESS_TTL),
             refresh_ttl=int(env.get("REMOTE_FRONT_REFRESH_TTL") or DEFAULT_REFRESH_TTL),

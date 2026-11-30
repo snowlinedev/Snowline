@@ -116,7 +116,7 @@ def create_app(
     routes = [
         *prm_routes,
         *auth_routes,
-        *login_routes(provider, config.owner_password),
+        *login_routes(provider, config.owner_password, config.owner_username),
         Route(
             config.resource_path,
             endpoint=proxy,

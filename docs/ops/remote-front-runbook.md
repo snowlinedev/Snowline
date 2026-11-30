@@ -80,8 +80,10 @@ SNOWLINE_SURFACES="main,shadow,remote"
 SNOWLINE_SURFACE_PLUGINS="main=*;remote=governance,memory"
 ```
 
-That serves the composed surface at `http://<primary>.<tailnet>.ts.net:8850/remote/mcp`
-— which is exactly `REMOTE_FRONT_UPSTREAM` in `fly.toml`. (Per gateway.md §2a a
+That serves the composed surface at `http://<primary>.<tailnet>.ts.net:8850/remote/mcp/`
+— which is exactly `REMOTE_FRONT_UPSTREAM` in `fly.toml`. **Keep the trailing
+slash:** the gateway answers the slashless path with a 307, and the front does
+not follow upstream redirects. (Per gateway.md §2a a
 constrained surface projects each allowlisted plugin's `main` tools onto it, so
 you get those plugins' tools on `/remote/mcp` without editing any manifest.)
 
@@ -145,6 +147,9 @@ fly secrets set \
   entered at the `/login` step. This is the only thing standing between a random
   internet visitor and your surface; make it long and random, and store it in
   your password manager (you type it once per connector authorization).
+- **`REMOTE_FRONT_OWNER_USERNAME`** (optional, a fourth secret) — when set,
+  `/login` also asks for a username and both must match; a wrong username and a
+  wrong password fail identically. Unset, the form is password-only.
 - **`REMOTE_FRONT_SIGNING_KEY`** — HMAC key that signs access tokens. Keeping it
   stable across restarts keeps issued access tokens valid; if it's lost/rotated,
   clients simply refresh (refresh tokens live in the store, not under this key),
