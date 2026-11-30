@@ -57,7 +57,10 @@ def build_manifest(base_url: str | None = None) -> dict:
         "health_path": "/health",
         # Plugin-path -> platform named-surface (gateway.md §2): memory's one
         # surface composes onto `main`. No isolated surface.
-        "surfaces": {"/mcp": "main"},
+        # `/remote/mcp` (the reads + `remember`, no `forget`) composes onto
+        # `remote`, the surface the public remote front reaches; a native
+        # mapping wins over the gateway's projection of `main` (gateway.md §2a).
+        "surfaces": {"/mcp": "main", "/remote/mcp": "remote"},
         # Replication opt-in (replication-continuity §4, #80): ADVISORY metadata
         # the §5 pairing step reads — without this block, `discover_participants`
         # skips memory and it is silently left out of the pair even though the

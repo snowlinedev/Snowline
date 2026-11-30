@@ -33,14 +33,48 @@ hardens into policy should graduate to a governance decision.\
 _SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
-def build_main_surface() -> FastMCP:
+# The tools the `remote` surface carries (decision e89078da): the reads plus
+# `remember`. `forget` is deliberately absent — a cloud agent may add or update
+# working memory but not delete it. An ALLOWLIST, so a tool added to `main`
+# later stays off `remote` until it is named here.
+REMOTE_TOOLS = frozenset({"memory_digest", "recall", "list_memories", "remember"})
+
+_REMOTE_INSTRUCTIONS = """\
+Snowline MEMORY, remote surface: durable cross-folder, cross-machine session \
+working context (conventions, gotchas, preferences, current focus). At session \
+start call `memory_digest()` for a bounded overview, then \
+`memory_digest(scope=...)` for a repo's index, then `recall` to pull bodies. \
+Save with `remember`. Deleting a memory is not available here.\
+"""
+
+
+def build_remote_surface() -> FastMCP:
+    """Build the `remote` FastMCP surface — what the PUBLIC remote front
+    reaches, mounted at `/remote/mcp`: `main`'s tools cut down to
+    `REMOTE_TOOLS`. Fails loud if an allowlisted tool no longer exists (a
+    rename must not silently shrink the surface)."""
+    mcp = build_main_surface(
+        name="snowline-memory-remote", instructions=_REMOTE_INSTRUCTIONS
+    )
+    present = {tool.name for tool in mcp._tool_manager.list_tools()}
+    missing = REMOTE_TOOLS - present
+    if missing:
+        raise RuntimeError(f"REMOTE_TOOLS names unknown tools: {sorted(missing)}")
+    for name in present - REMOTE_TOOLS:
+        mcp.remove_tool(name)
+    return mcp
+
+
+def build_main_surface(
+    *, name: str = "snowline-memory", instructions: str = _INSTRUCTIONS
+) -> FastMCP:
     """Build the `main` FastMCP surface with the memory tools registered. Returns
     a fresh `FastMCP` so the app builds one and tests can build their own."""
     mcp = FastMCP(
-        "snowline-memory",
+        name,
         stateless_http=True,
         transport_security=_SECURITY,
-        instructions=_INSTRUCTIONS,
+        instructions=instructions,
     )
 
     def _remember_sync(content, name, description, kind, scope):

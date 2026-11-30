@@ -79,6 +79,15 @@ isolation from the real governance graph until a line is graduated. Write tools 
 writes exist only on the `main` surface.\
 """
 
+_REMOTE_INSTRUCTIONS = """\
+Snowline GOVERNANCE, remote (read-only) surface: the decision graph \
+(`list_decisions`, `applicable_decisions`, `get_decision`) and the artifact \
+graph of governing specs/plans/references (`applicable_artifacts`, \
+`get_artifact`, `governance_corpus_search`). `applicable_*` walk the scope tree \
+upward, halting at the first isolated ancestor. Nothing here writes: recording \
+or changing a decision or artifact happens on the tailnet `main` surface.\
+"""
+
 # DNS-rebinding protection on the streamable-HTTP transport (the monolith's
 # default). Hosts/origins can be widened via env in a later increment if needed;
 # behind the platform trust gate the plugin is reached on the tailnet.
@@ -884,6 +893,34 @@ def build_main_surface(
         )
 
     install_text_safe_pre_parse(mcp)
+    return mcp
+
+
+def build_remote_surface(
+    scope_client: ScopeClient | None = None,
+    milestone_client: MilestoneClient | None = None,
+) -> FastMCP:
+    """Build the `remote` FastMCP surface — what the PUBLIC remote front
+    (ops/remote-front) reaches, mounted on the governance app at `/remote/mcp`
+    (decision e89078da: a curated tool set before unattended cloud agents
+    connect).
+
+    A THIRD FastMCP instance carrying ONLY the real-graph READ tools (the same
+    handlers `main` and `shadow` register, via `_register_read_tools`). No
+    write verb of any kind is registered — not the real writes, not the shadow
+    writes — so a cloud agent on this surface physically cannot mutate
+    governance. Like `shadow`, the absence is by construction: a tool added to
+    `main` later does NOT appear here unless it is added to the shared read
+    registration deliberately."""
+    client: ScopeClient = scope_client or HttpScopeClient()
+    mclient: MilestoneClient = milestone_client or HttpMilestoneClient()
+    mcp = FastMCP(
+        "snowline-governance-remote",
+        stateless_http=True,
+        transport_security=_SECURITY,
+        instructions=_REMOTE_INSTRUCTIONS,
+    )
+    _register_read_tools(mcp, client, mclient)
     return mcp
 
 
