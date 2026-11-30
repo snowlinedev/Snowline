@@ -106,7 +106,7 @@ SNOWLINE_SURFACE_PLUGINS="main=*;remote=native:governance,memory,pm"
 ```
 
 That serves the composed surface at `http://<primary>.<tailnet>.ts.net:8850/remote/mcp/`
-— which is exactly `REMOTE_FRONT_UPSTREAM` in `fly.toml`. **Keep the trailing
+on the main port. The front does not use that port: give it the surface door in §3a and set `REMOTE_FRONT_UPSTREAM` to the door's address. **Keep the trailing
 slash:** the gateway answers the slashless path with a 307, and the front does
 not follow upstream redirects. (Per gateway.md §2a a
 constrained surface projects each allowlisted plugin's `main` tools onto it, so
