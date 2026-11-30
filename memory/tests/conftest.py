@@ -116,7 +116,11 @@ def clean_db(migrated_db):
     from snowline_memory.db import session_scope
 
     with session_scope() as s:
-        s.execute(sa.text("TRUNCATE memories RESTART IDENTITY CASCADE"))
+        s.execute(
+            sa.text(
+                "TRUNCATE memories, remote_memory_reviews RESTART IDENTITY CASCADE"
+            )
+        )
     yield
 
 
@@ -187,6 +191,7 @@ def memory_stores(_replication_stores) -> dict:
     the memories table (so a test's rows never leak into the next)."""
     tables = (
         "memories",
+        "remote_memory_reviews",
         "replication_subscriptions",
         "replication_outbox",
         "replication_stream_counters",

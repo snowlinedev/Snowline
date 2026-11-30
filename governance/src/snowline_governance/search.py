@@ -11,7 +11,9 @@ Two corpora, merged and ranked:
     read happens on the follow-up `get_artifact`.
   * `decision` — current decision leaves (statement + rationale); superseded
     predecessors stay searchable only through their superseding leaf, matching
-    the default read posture everywhere else.
+    the default read posture everywhere else. Remote decisions the owner
+    REJECTED never match; unconfirmed ones carry `unconfirmed_remote` +
+    `caution` (work item 4a5c16d8).
 
 Row shape mirrors the shadow tool (`{kind, id, snippet, rank}` + per-kind
 identity: artifacts carry `title` + `governs`/`governs_all`, decisions carry
@@ -28,7 +30,7 @@ import uuid
 from sqlalchemy import func, or_, select, true
 from sqlalchemy.orm import Session
 
-from snowline_governance import branching
+from snowline_governance import branching, decisions
 from snowline_governance.models import (
     Artifact,
     ArtifactGoverns,
@@ -79,7 +81,8 @@ def _decision_stmt_parts(scope_id: uuid.UUID | None):
     is intra-scope, so this equals the per-scope leaf filter)."""
     text = func.concat_ws(" ", Decision.decision, Decision.rationale)
     filters = [
-        branching.leaf_filter(Decision.id, Decision.supersedes_id, true())
+        branching.leaf_filter(Decision.id, Decision.supersedes_id, true()),
+        Decision.id.not_in(decisions.rejected_ids_subquery()),
     ]
     if scope_id is not None:
         filters.append(Decision.scope_id == scope_id)
@@ -174,15 +177,21 @@ def corpus_search(
         .order_by(rank.desc(), Decision.id.asc())
         .limit(lim)
     )
+    dec_rows = session.execute(stmt).all()
+    # ONE batched review read for the matched decisions (never per row).
+    reviews = decisions.review_states(session, [rid for rid, *_ in dec_rows])
     rows.extend(
-        {
-            "kind": "decision",
-            "id": str(rid),
-            "scope": rscope,
-            "snippet": rsnippet,
-            "rank": float(rrank),
-        }
-        for rid, rscope, rsnippet, rrank in session.execute(stmt)
+        decisions.flag_row(
+            {
+                "kind": "decision",
+                "id": str(rid),
+                "scope": rscope,
+                "snippet": rsnippet,
+                "rank": float(rrank),
+            },
+            reviews.get(rid),
+        )
+        for rid, rscope, rsnippet, rrank in dec_rows
     )
     total += (
         session.scalar(

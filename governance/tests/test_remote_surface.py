@@ -31,6 +31,11 @@ WRITES_THAT_MUST_STAY_OFF = {
     "graduate",
     "graduate_branch",
     "record_branch_rejection",
+    # Owner review of remote writes: the public door must never confirm (or
+    # reject) its own writes (work item 4a5c16d8).
+    "list_unconfirmed_remote_decisions",
+    "confirm_remote_decision",
+    "reject_remote_decision",
 }
 
 
