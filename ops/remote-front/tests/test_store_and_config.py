@@ -192,3 +192,33 @@ def test_corrupt_stored_records_read_as_absent(tmp_path, caplog):
             # And the prune walk over an unreadable token row still works.
             assert store.prune_clients(1) is True
     assert "unreadable stored" in caplog.text
+
+
+def _env(**extra):
+    return {
+        "REMOTE_FRONT_ISSUER_URL": "https://x.fly.dev",
+        "REMOTE_FRONT_UPSTREAM": "http://mini:8850/remote/mcp/",
+        "REMOTE_FRONT_OWNER_PASSWORD": "pw",
+        **extra,
+    }
+
+
+def test_allowed_redirect_hosts_parse():
+    assert Config.from_env(_env()).allowed_redirect_hosts is None
+    assert Config.from_env(
+        _env(REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS=" ")
+    ).allowed_redirect_hosts is None
+    cfg = Config.from_env(
+        _env(REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS="Claude.ai, claude.com ,")
+    )
+    assert cfg.allowed_redirect_hosts == frozenset({"claude.ai", "claude.com"})
+
+
+@pytest.mark.parametrize(
+    "bad", ["https://claude.ai", "claude.ai/api", "claude.ai:443"]
+)
+def test_allowed_redirect_hosts_must_be_bare_hostnames(bad):
+    """A scheme/path/port would never match a hostname and silently lock every
+    client out — refuse it at boot instead."""
+    with pytest.raises(ConfigError, match="bare hostname"):
+        Config.from_env(_env(REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS=bad))

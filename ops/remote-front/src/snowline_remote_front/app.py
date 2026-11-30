@@ -76,6 +76,7 @@ def create_app(
         refresh_ttl=config.refresh_ttl,
         canonical_resource=config.resource_url,
         max_clients=config.max_clients,
+        allowed_redirect_hosts=config.allowed_redirect_hosts,
     )
     verifier = ProviderTokenVerifier(provider)
 

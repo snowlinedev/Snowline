@@ -341,3 +341,104 @@ def test_login_requires_the_configured_username(no_login_delay):
         assert resp.status_code == 401
         assert "Incorrect credential." in resp.text
         assert 'name="username"' in resp.text
+
+
+# --- redirect-host allowlist (REMOTE_FRONT_ALLOWED_REDIRECT_HOSTS) ----------
+
+CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+
+
+async def _try_register(app, redirect_uris):
+    async with front_client(app) as client:
+        return await client.post(
+            "/register",
+            json={
+                "redirect_uris": redirect_uris,
+                "token_endpoint_auth_method": "client_secret_post",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        )
+
+
+def _front_allowing(*hosts, store=None):
+    return build_front(
+        config=build_config(allowed_redirect_hosts=frozenset(hosts)), store=store
+    )
+
+
+def test_listed_redirect_host_registers():
+    resp = anyio.run(_try_register, _front_allowing("claude.ai"), [CLAUDE_CALLBACK])
+    assert resp.status_code == 201, resp.text
+
+
+@pytest.mark.parametrize(
+    "redirect_uris",
+    [
+        ["https://evil.example/cb"],
+        # exact hostname match: neither a look-alike suffix nor a subdomain
+        ["https://claude.ai.evil.example/cb"],
+        ["https://sub.claude.ai/cb"],
+        # a listed host over plain http
+        ["http://claude.ai/api/mcp/auth_callback"],
+        # loopback is refused unless `localhost` is listed
+        ["http://localhost:1234/callback"],
+        # ONE unlisted URI poisons the registration
+        [CLAUDE_CALLBACK, "https://evil.example/cb"],
+    ],
+)
+def test_unlisted_redirect_host_is_refused(redirect_uris):
+    resp = anyio.run(_try_register, _front_allowing("claude.ai"), redirect_uris)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_redirect_uri"
+
+
+def test_listing_localhost_admits_loopback_redirects():
+    app = _front_allowing("claude.ai", "localhost")
+    for uri in ("http://localhost:1234/callback", "http://127.0.0.1:9/cb"):
+        assert anyio.run(_try_register, app, [uri]).status_code == 201
+
+
+def test_no_allowlist_keeps_registration_open():
+    resp = anyio.run(_try_register, build_front(), ["https://anything.example/cb"])
+    assert resp.status_code == 201
+
+
+async def _authorize_status(app, client_id):
+    async with front_client(app) as client:
+        _verifier, challenge = pkce_pair()
+        resp = await client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": REDIRECT_URI,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "s",
+                "resource": RESOURCE,
+            },
+        )
+        return resp
+
+
+def test_client_stored_before_the_allowlist_stops_working():
+    """A client registered while registration was open (redirect host not on
+    the later allowlist) must not reach the login page once the list is set."""
+    from snowline_remote_front.store import InMemoryStore
+
+    store = InMemoryStore()
+
+    async def _register_open():
+        async with front_client(build_front(store=store)) as client:
+            return await register_client(client)
+
+    reg = anyio.run(_register_open)
+    open_resp = anyio.run(_authorize_status, build_front(store=store), reg["client_id"])
+    assert open_resp.status_code == 302 and "/login" in open_resp.headers["location"]
+
+    closed = anyio.run(
+        _authorize_status, _front_allowing("claude.ai", store=store), reg["client_id"]
+    )
+    assert closed.status_code == 400
+    assert "/login" not in closed.headers.get("location", "")
