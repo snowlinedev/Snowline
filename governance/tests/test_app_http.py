@@ -67,9 +67,10 @@ def test_shadow_surface_served_at_shadow_mcp_and_isolated(monkeypatch):
     assert "record_decision" not in names  # the isolation property, over HTTP
 
 
-def test_remote_surface_served_at_remote_mcp_and_read_only(monkeypatch):
+def test_remote_surface_served_at_remote_mcp_and_curated(monkeypatch):
     """The `remote` surface (what the public remote front reaches) is at exactly
-    `/remote/mcp` and carries ONLY the real-graph reads. Pinned as an exact set:
+    `/remote/mcp` and carries the real-graph reads plus the one add-only write,
+    `record_decision`. Pinned as an exact set:
     a write verb — or any new tool — must not reach the public door by
     accident."""
     names = anyio.run(_list_tools, _app(monkeypatch), "/remote/mcp")
@@ -85,6 +86,7 @@ def test_remote_surface_served_at_remote_mcp_and_read_only(monkeypatch):
             "list_artifact_versions",
             "list_artifacts",
             "list_decisions",
+            "record_decision",
             "unreconciled_decisions",
         ]
     )

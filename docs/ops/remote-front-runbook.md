@@ -117,6 +117,13 @@ you get those plugins' tools on `/remote/mcp` without editing any manifest.)
 > change the allowlist + restart and see the tool list change. This is issue
 > #120's "verified by pointing the front at a non-`main` surface" acceptance.
 
+**Who is calling.** The front logs one `caller` line per proxied request: the
+OAuth client id, the `User-Agent`, the JSON-RPC method, the tool name on
+`tools/call`, and the client's self-reported name and version on `initialize`
+(`fly logs | grep caller`). Names only, never arguments or results. Everything
+but the client id is self-reported, so use it to tell products apart, not as a
+security control.
+
 ## 4. Tailscale ACL — scope `tag:remote-front` to the gateway port ONLY
 
 **Required companion change.** In the Tailscale admin console ACL, define the tag
