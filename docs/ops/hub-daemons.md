@@ -333,3 +333,62 @@ first test the flock on `~/Library/Application Support/Snowline/autocut.lock`.
 While a cut holds it they refuse with exit 75, naming the lock and the log.
 `--wait` polls every 15s for up to 15 minutes instead. A fire that starts in
 the few seconds between the check and the bootout is not covered.
+
+## DB backups
+
+`dev.snowline.backup` dumps every live Snowline store hourly and uploads each
+dump to a Tigris bucket (`ops/hub/snowline-backup.sh`, decision 7deeb616). It
+is a **per-user LaunchAgent** on purpose, not one of the system daemons
+above: Postgres is the owner's agent and the bucket keys are in the owner's
+`~/.config/snowline`.
+
+- **Stores.** Every `snowline_*` database in the server catalog except
+  scratch names (`_test`, `_dryrun`, `_e2e`, `_restore`, `snowline_dev`),
+  so a new service's store is covered from its first hour.
+  `SNOWLINE_BACKUP_DBS` replaces the list.
+- **Off-machine copy.** The private Tigris bucket named in
+  `~/.config/snowline/backup.env` (`BUCKET_NAME`, `AWS_ENDPOINT_URL_S3`,
+  `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), under the key
+  prefix `db-backups/`. The bucket was made with `fly storage create` and is
+  on the Fly bill. The keys are never logged. iCloud Drive is off on the hub
+  and is not part of this.
+- **Local copy.** `~/Library/Application Support/Snowline/db-backups/`, as
+  `<store>-<YYYYMMDD-HHMMSS>Z.dump` (UTC, owner-only). `SNOWLINE_BACKUP_DIR`
+  overrides it. It is on the same disk as the databases, so it only saves a
+  download; the bucket is the backup. `.env` secrets are not backed up.
+- **Each run** takes a lock (a second run steps aside, exit 75), waits up to
+  120 s for Postgres, dumps each store to a `.partial`, checks it with
+  `pg_restore -l`, renames it, uploads it and confirms the bucket holds the
+  same number of bytes. A store whose dump or upload fails does not skip the
+  others; the run exits 1. Every run logs `run start` and `run exit <code>`
+  to `~/Library/Logs/snowline-backup.log`, and one `uploaded <store> to ...`
+  line per store.
+- **Retention**, the same locally and in the bucket: every dump for 2 days
+  (`SNOWLINE_BACKUP_HOURLY_DAYS`), then each day's earliest dump up to 30
+  days (`SNOWLINE_BACKUP_RETENTION_DAYS`). A store's newest three are always
+  kept.
+- **Install or reload**, as the owner from the canonical checkout, no sudo:
+  `ops/hub/install-backup-agent.sh`. It copies the tracked plist into
+  `~/Library/LaunchAgents/`, reloads the agent, fires one run through
+  launchd and exits 0 only when that run logged `run exit 0`.
+- **Is it alive?** `tail ~/Library/Logs/snowline-backup.log` shows a
+  `run exit 0` within the last hour with an `uploaded` line per store.
+- **Restore** one store: `pg_restore --clean --if-exists --no-owner -d snowline_pm <dump>`
+  (destructive), or into a scratch DB first:
+  `createdb snowline_restore && pg_restore --no-owner -d snowline_restore <dump>`.
+- **Restore when the hub's disk is gone.** The keys in `backup.env` die with
+  the disk, so make a new pair for the same bucket in the Tigris console
+  (`fly storage dashboard snowline-hub-backups`), then list and fetch:
+
+  ```sh
+  set -a; . ~/.config/snowline/backup.env; set +a
+  s3() { printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" \
+           | curl -fsS -K - --aws-sigv4 "aws:amz:$AWS_REGION:s3" "$@"; }
+  s3 "$AWS_ENDPOINT_URL_S3/$BUCKET_NAME?list-type=2&prefix=db-backups/snowline_pm-" \
+    | grep -o '<Key>[^<]*</Key>'
+  s3 -o pm.dump "$AWS_ENDPOINT_URL_S3/$BUCKET_NAME/<key from the list>"
+  ```
+
+The script runs in place from the checkout, so moving or deleting the
+checkout stops the backups (launchd logs EX_CONFIG). Re-run the installer
+after moving it.
