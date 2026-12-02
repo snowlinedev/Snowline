@@ -35,6 +35,8 @@ from snowline_platform.db import session_scope
 from snowline_platform.gateway import discover_upstreams
 from snowline_platform.platform_tools import (
     PLATFORM_MCP_PATH,
+    PLATFORM_REMOTE_MCP_PATH,
+    build_platform_remote_surface,
     PLATFORM_PLUGIN_NAME,
     build_platform_tools_surface,
     platform_self_manifest,
@@ -185,7 +187,10 @@ def test_self_entry_does_not_break_plugin_listing_or_health_manifest():
     self_entry = listed["platform"]
     assert self_entry["status"] == "unknown"  # not yet health-checked
     assert self_entry["manifest"]["base_url"] == config.platform_self_url()
-    assert self_entry["manifest"]["surfaces"] == {PLATFORM_MCP_PATH: "main"}
+    assert self_entry["manifest"]["surfaces"] == {
+        PLATFORM_MCP_PATH: "main",
+        PLATFORM_REMOTE_MCP_PATH: "remote",
+    }
     # health_path stays the default /health (the platform's own liveness), and
     # health_url therefore points at the platform, not the tool app.
     assert self_entry["manifest"]["health_path"] == "/health"
@@ -471,3 +476,97 @@ def test_platform_instructions_size_and_content():
     assert "list_milestones" in _INSTRUCTIONS
     tools = {t.name for t in anyio.run(build_platform_tools_surface().list_tools)}
     assert set(re.findall(r"`([a-z_]+)(?:\(|`)", _INSTRUCTIONS)) <= tools
+
+
+# --- the curated `remote` app (Snowline#346) ---------------------------------
+
+
+def test_self_entry_maps_only_the_curated_app_onto_remote():
+    """On `remote` the self-entry contributes its curated read-only app, never
+    the full `/platform/mcp` set — natively, and under a `native:` allowlist
+    (which is how the production remote surface is configured)."""
+    from snowline_platform.config import NativeOnlyAllowlist
+
+    reg = PluginRegistry()
+    reg.upsert(platform_self_manifest())
+
+    native = discover_upstreams(reg, "remote")
+    assert [u.plugin_path for u in native] == [PLATFORM_REMOTE_MCP_PATH]
+
+    listed = discover_upstreams(
+        reg, "remote", allowlist=NativeOnlyAllowlist({"platform"})
+    )
+    assert [u.plugin_path for u in listed] == [PLATFORM_REMOTE_MCP_PATH]
+
+    # Not named in the native-only allowlist -> absent (fails closed).
+    assert (
+        discover_upstreams(reg, "remote", allowlist=NativeOnlyAllowlist({"pm"}))
+        == []
+    )
+
+
+def test_remote_app_exposes_list_scopes_only_and_it_is_read_only(clean_db):
+    """The remote app carries exactly one tool. Its rows give slug + parent so
+    a client can pick a scope, and no write verb exists to call."""
+    with session_scope() as s:
+        scopes.create(s, slug="acme", name="Acme", kind="org")
+        scopes.create(s, slug="acme/widget", name="Widget", kind="project")
+
+    surface = build_platform_remote_surface()
+    tools = anyio.run(surface.list_tools)
+    assert [t.name for t in tools] == ["list_scopes"]
+
+    def _call(args: dict) -> dict:
+        res = anyio.run(surface.call_tool, "list_scopes", args)
+        content = res[0] if isinstance(res, tuple) else res
+        return json.loads(content[0].text)
+
+    assert _call({}) == {
+        "scopes": [
+            {
+                "slug": "acme",
+                "name": "Acme",
+                "kind": "org",
+                "parent": None,
+                "org": "acme",
+                "status": "active",
+            },
+            {
+                "slug": "acme/widget",
+                "name": "Widget",
+                "kind": "project",
+                "parent": "acme",
+                "org": "acme",
+                "status": "active",
+            },
+        ]
+    }
+
+    assert _call({"org": "other"}) == {"scopes": []}
+
+
+def test_remote_surface_composes_platform_list_scopes_and_no_writes(
+    clean_db, monkeypatch
+):
+    """End to end through the gateway on a native-only `remote` surface: the
+    client sees `platform__list_scopes` and none of the scope/milestone writes."""
+    from snowline_platform.platform_tools import build_platform_tools_surface as _full
+
+    base = config.platform_self_url()
+    connector = InMemoryConnector(
+        {
+            base + PLATFORM_MCP_PATH: _full(),
+            base + PLATFORM_REMOTE_MCP_PATH: build_platform_remote_surface(),
+        }
+    )
+    monkeypatch.setenv("SNOWLINE_SURFACES", "main,remote")
+    monkeypatch.setenv("SNOWLINE_SURFACE_PLUGINS", "main=*;remote=native:platform")
+    app = _app(connector)
+
+    async def _list(session):
+        return await session.list_tools()
+
+    names = {
+        t.name for t in anyio.run(_run_against_surface, app, "/remote/mcp", _list).tools
+    }
+    assert names == {"platform__list_scopes"}

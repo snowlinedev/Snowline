@@ -270,6 +270,20 @@ def build_platform_tools_mount() -> _ServerMount:
     return _ServerMount(PLATFORM_MCP_PATH, surface._mcp_server)
 
 
+def build_platform_remote_tools_mount() -> _ServerMount:
+    """The platform's curated `remote` tool app (`platform_tools.
+    build_platform_remote_surface`, Snowline#346) as a `_ServerMount` at
+    `/platform/remote/mcp` — the serve half of the self-entry's `remote`
+    mapping, the twin of `build_platform_tools_mount`."""
+    from snowline_platform.platform_tools import (
+        PLATFORM_REMOTE_MCP_PATH,
+        build_platform_remote_surface,
+    )
+
+    surface = build_platform_remote_surface()
+    return _ServerMount(PLATFORM_REMOTE_MCP_PATH, surface._mcp_server)
+
+
 def mount_gateway(app, mounts: list[_ServerMount]) -> None:
     """Mount each surface's ASGI handler on the FastAPI/Starlette `app`.
 

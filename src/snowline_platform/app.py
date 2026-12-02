@@ -38,6 +38,7 @@ from snowline_platform.db import session_scope
 from snowline_platform.gateway import UpstreamConnector
 from snowline_platform.gateway_app import (
     ROOT_SURFACE,
+    build_platform_remote_tools_mount,
     build_platform_tools_mount,
     build_surface_mounts,
     gateway_lifespan,
@@ -366,6 +367,8 @@ def create_app(
     # `build_surface_mounts` (which is per-named-surface, and asserted route-exact
     # by tests) — it is not a surface, it is a plugin-shaped tool endpoint.
     mounts.append(build_platform_tools_mount())
+    # Its curated read-only twin for the `remote` surface (Snowline#346).
+    mounts.append(build_platform_remote_tools_mount())
     app.state.gateway_mounts = mounts
     mount_gateway(app, mounts)
 
