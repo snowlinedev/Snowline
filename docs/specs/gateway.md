@@ -34,7 +34,9 @@ composes; it never imports plugin code (plugins are addressed by URL).
   registry verbs — `scope-namespace.md` §4, `milestones.md` §5) are NOT an
   in-aggregator special case. The platform mounts an MCP streamable-HTTP tool app
   on its own HTTP app at `/platform/mcp`, and seeds a `platform` **registry
-  entry** at its own loopback `base_url` mapping `{"/platform/mcp": "main"}`. The
+  entry** at its own loopback `base_url` mapping `{"/platform/mcp": "main"}`
+  (plus `{"/platform/remote/mcp": "remote"}`, a curated app carrying only the
+  read-only `list_scopes`, for the cloud-facing `remote` surface). The
   gateway then composes it onto `main` through the *ordinary* `discover_upstreams`
   path — the aggregator does not know this upstream is the platform — and the
   tools surface namespaced `platform__<tool>` by the same `<plugin>__<tool>`

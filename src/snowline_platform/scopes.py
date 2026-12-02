@@ -160,12 +160,16 @@ def ancestors(session: Session, scope: Scope) -> list[Scope]:
 
 
 def list_scopes(session: Session, org: str | None = None) -> list[dict]:
-    """All scopes as lightweight rows (slug, name, kind, derived org, status,
-    isolated), slug-ordered. `org` narrows to one org (the first slug segment).
-    Read-only (carried from `graph.list_scopes`, with `isolated` exposed)."""
+    """All scopes as lightweight rows (slug, name, kind, derived org, parent
+    slug, status, isolated), slug-ordered. `org` narrows to one org (the first
+    slug segment). `parent` is the slug the AUTHORITATIVE `parent_id` edge
+    points at (None for a root, or for a dangling edge). Read-only (carried
+    from `graph.list_scopes`, with `isolated` exposed)."""
     org = canonical_slug(org)
+    rows = list(session.scalars(select(Scope).order_by(Scope.slug.asc())))
+    slug_by_id = {sc.id: sc.slug for sc in rows}
     out: list[dict] = []
-    for sc in session.scalars(select(Scope).order_by(Scope.slug.asc())):
+    for sc in rows:
         scope_org = sc.slug.split("/", 1)[0]
         if org is not None and scope_org != org:
             continue
@@ -175,6 +179,7 @@ def list_scopes(session: Session, org: str | None = None) -> list[dict]:
                 "name": sc.name,
                 "kind": sc.kind,
                 "org": scope_org,
+                "parent": slug_by_id.get(sc.parent_id),
                 "status": sc.status,
                 "isolated": sc.isolated,
             }

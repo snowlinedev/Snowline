@@ -59,6 +59,23 @@ PLATFORM_PLUGIN_NAME = "platform"
 # `shadow` gets NO platform tools, by composition alone).
 PLATFORM_MCP_PATH = "/platform/mcp"
 
+# The platform's CURATED tool app for the `remote` surface (Snowline#346) — the
+# surface a cloud client reaches through the OAuth front. It carries ONE
+# read-only tool (`list_scopes`) so a remote client can pick the right scope
+# before it files work. The self-entry maps it natively onto `remote`, exactly
+# as governance/memory/pm map their own curated `remote` apps, so a native-only
+# surface (`remote=native:...,platform`) gets this app and never the full
+# `/platform/mcp` set (scope and milestone WRITES stay on `main`).
+PLATFORM_REMOTE_MCP_PATH = "/platform/remote/mcp"
+REMOTE_SURFACE = "remote"
+
+_REMOTE_INSTRUCTIONS = """\
+Snowline PLATFORM remote surface: read-only. `list_scopes` returns every \
+registered scope (slug, name, kind, parent, org, status) — call it to choose \
+the right scope slug before filing a work item, decision or memory. Scopes \
+cannot be created or changed from this surface.\
+"""
+
 _INSTRUCTIONS = """\
 Snowline PLATFORM surface: scopes (the `owner/repo` addressing tree; \
 `list_scopes`, `resolve_scope`) and the milestone registry (`list_milestones`, \
@@ -627,12 +644,47 @@ def build_platform_tools_surface() -> FastMCP:
     return mcp
 
 
+def build_platform_remote_surface() -> FastMCP:
+    """The platform's curated `remote` tool app (Snowline#346): `list_scopes`
+    and nothing else. Read-only — a remote client learns which scopes exist
+    (and how they nest) so it can address `create_work_item`, `record_decision`
+    and `remember` correctly; every scope and milestone write stays on `main`.
+    `isolated` is left out of the rows: it is a governance-inheritance detail a
+    remote client has no use for when choosing where to file."""
+    mcp = FastMCP(
+        "snowline-platform-remote",
+        stateless_http=True,
+        transport_security=_SECURITY,
+        instructions=_REMOTE_INSTRUCTIONS,
+    )
+
+    def _list_scopes_sync(org: str | None) -> dict:
+        with session_scope() as session:
+            rows = scopes.list_scopes(session, org=org)
+        keep = ("slug", "name", "kind", "parent", "org", "status")
+        return {"scopes": [{k: row[k] for k in keep} for row in rows]}
+
+    @mcp.tool()
+    async def list_scopes(org: str | None = None) -> dict:
+        """List every registered scope, slug-ordered: `slug` (what you pass as
+        `scope` / `primary_scope` to other tools), `name`, `kind`
+        (org/project/component/topic/initiative), `parent` (the parent scope's
+        slug, null for a top-level scope), `org` (the first slug segment) and
+        `status`. `org` narrows to one org. Call this before filing a work
+        item, decision or memory when you are unsure which scope fits; if no
+        scope fits, ask the owner rather than inventing a slug. Read-only."""
+        return await anyio.to_thread.run_sync(_list_scopes_sync, org)
+
+    return mcp
+
+
 def platform_self_manifest() -> PluginManifest:
     """The `platform` registry entry that makes the platform its OWN upstream
     (decision 0503fff0): its loopback `base_url` (config.platform_self_url), the
-    `/platform/mcp` tool app mapped onto `main` (`ROOT_SURFACE`), and NOTHING
-    onto any isolation surface — so the native tools compose onto `main` and only
-    `main`, through the ordinary gateway path.
+    `/platform/mcp` tool app mapped onto `main` (`ROOT_SURFACE`), the curated
+    read-only `/platform/remote/mcp` app mapped onto `remote` (Snowline#346),
+    and NOTHING onto any isolation surface — so the full native tool set
+    composes onto `main` and only `main`, through the ordinary gateway path.
 
     It is an ORDINARY manifest: the gateway's `discover_upstreams` and the health
     poller treat it like any plugin (no special-casing anywhere). `mcp_path` /
@@ -642,5 +694,8 @@ def platform_self_manifest() -> PluginManifest:
     return PluginManifest(
         name=PLATFORM_PLUGIN_NAME,
         base_url=config.platform_self_url(),
-        surfaces={PLATFORM_MCP_PATH: ROOT_SURFACE},
+        surfaces={
+            PLATFORM_MCP_PATH: ROOT_SURFACE,
+            PLATFORM_REMOTE_MCP_PATH: REMOTE_SURFACE,
+        },
     )

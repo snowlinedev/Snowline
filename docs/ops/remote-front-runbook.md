@@ -102,8 +102,13 @@ SNOWLINE_SURFACES="main,shadow,remote"
 # `native:` = each listed plugin contributes ONLY its own curated
 # `/remote/mcp` tool set; a plugin without one contributes nothing, instead of
 # its whole `main` (gateway.md §2a).
-SNOWLINE_SURFACE_PLUGINS="main=*;remote=native:governance,memory,pm"
+SNOWLINE_SURFACE_PLUGINS="main=*;remote=native:governance,memory,pm,platform"
 ```
+
+`platform` in that list adds one read-only tool, `platform__list_scopes`, so a
+remote client can see which scopes exist (slug, name, kind, parent) before it
+files work. Scope and milestone writes stay on `main`. Leave `platform` out and
+the remote surface has no scope listing.
 
 That serves the composed surface at `http://<primary>.<tailnet>.ts.net:8850/remote/mcp/`
 on the main port. The front does not use that port: give it the surface door in §3a and set `REMOTE_FRONT_UPSTREAM` to the door's address. **Keep the trailing
