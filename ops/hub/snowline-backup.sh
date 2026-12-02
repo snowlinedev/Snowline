@@ -89,9 +89,11 @@ else
 fi
 # One signed request to the bucket. The keys go to curl on stdin, so they are
 # never in a process listing or the log. (curl does not inherit the lock fd.)
+# No overall time cap, so a large dump is not cut off: a request is dropped
+# only when it moves under 1 KB/s for a minute.
 s3() {
     printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" \
-        | curl -sS --fail --connect-timeout 20 --max-time 300 -K - \
+        | curl -sS --fail --connect-timeout 20 --speed-limit 1024 --speed-time 60 -K - \
             --aws-sigv4 "aws:amz:${AWS_REGION:-auto}:s3" "$@" 9>&-
 }
 # Upload one dump and confirm the bucket holds all of it.
@@ -155,10 +157,11 @@ for DB in $DBS; do
         OUT=""
         log "dumped ${DB} ($(stat -f %z "$DEST/$FILE" 2>/dev/null || echo '?') bytes)"
         # The dump stays on disk if the upload fails, but the store is failed.
+        # The upload is waited for like the dump, so a TERM is handled at once.
         if [ -z "$BUCKET_URL" ]; then
             log "FAILED to upload ${DB}: no bucket configured" >&2
             FAILED="$FAILED $DB"
-        elif upload "$DEST/$FILE" "${PREFIX}${FILE}"; then
+        elif upload "$DEST/$FILE" "${PREFIX}${FILE}" & CHILD=$!; wait "$CHILD"; rc=$?; CHILD=""; [ "$rc" -eq 0 ]; then
             log "uploaded ${DB} to ${BUCKET_NAME}/${PREFIX}${FILE}"
         else
             log "FAILED to upload ${DB} to ${BUCKET_NAME}/${PREFIX}${FILE}" >&2

@@ -386,7 +386,7 @@ above: Postgres is the owner's agent and the bucket keys are in the owner's
            | curl -fsS -K - --aws-sigv4 "aws:amz:$AWS_REGION:s3" "$@"; }
   s3 "$AWS_ENDPOINT_URL_S3/$BUCKET_NAME?list-type=2&prefix=db-backups/snowline_pm-" \
     | grep -o '<Key>[^<]*</Key>'
-  s3 -o pm.dump "$AWS_ENDPOINT_URL_S3/$BUCKET_NAME/db-backups/<key from the list>"
+  s3 -o pm.dump "$AWS_ENDPOINT_URL_S3/$BUCKET_NAME/<key from the list>"
   ```
 
 The script runs in place from the checkout, so moving or deleting the
