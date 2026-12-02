@@ -7,8 +7,9 @@
     <string>dev.snowline.backup</string>
 
     <!-- Hourly dump of every live Snowline store (ops/hub/snowline-backup.sh).
-         A per-user agent on purpose: Postgres is the owner's agent and iCloud
-         Drive syncs in the owner's session. One-shot, not KeepAlive.
+         Each dump is uploaded to a Tigris bucket. A per-user agent on
+         purpose: Postgres is the owner's agent and the bucket keys are in
+         the owner's ~/.config/snowline. One-shot, not KeepAlive.
          Install: ops/hub/install-backup-agent.sh (as the owner, no sudo). -->
     <key>ProgramArguments</key>
     <array>
