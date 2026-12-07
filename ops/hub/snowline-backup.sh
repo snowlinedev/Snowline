@@ -96,12 +96,16 @@ s3() {
         | curl -sS --fail --connect-timeout 20 --speed-limit 1024 --speed-time 60 -K - \
             --aws-sigv4 "aws:amz:${AWS_REGION:-auto}:s3" "$@" 9>&-
 }
+# A dropped connection is retried: about one request in a hundred to the
+# bucket is reset while connecting, and curl's plain --retry does not cover
+# that. Only for requests that are safe to repeat and write nothing to stdout.
+RETRY="--retry 3 --retry-all-errors --retry-delay 3"
 # Upload one dump and confirm the bucket holds all of it.
 upload() {   # <local file> <key>
     local size remote
     size="$(stat -f %z "$1")" || return 1
-    s3 --retry 2 -o /dev/null -T "$1" "$BUCKET_URL/$2" || return 1
-    remote="$(s3 -o /dev/null -I -w '%header{content-length}' "$BUCKET_URL/$2")" || return 1
+    s3 $RETRY -o /dev/null -T "$1" "$BUCKET_URL/$2" || return 1
+    remote="$(s3 $RETRY -o /dev/null -I -w '%header{content-length}' "$BUCKET_URL/$2")" || return 1
     [ "$remote" = "$size" ]
 }
 # Which of a store's dumps have aged out. stdin: file or key names, one per
@@ -181,7 +185,7 @@ for DB in $DBS; do
         if KEYS="$(s3 "$BUCKET_URL?list-type=2&prefix=${PREFIX}${DB}-")"; then
             printf '%s' "$KEYS" | grep -o '<Key>[^<]*</Key>' | sed -E "s|^<Key>${PREFIX}||; s|</Key>$||" \
                 | expired "$DB" | while read -r name; do
-                    s3 -o /dev/null -X DELETE "$BUCKET_URL/${PREFIX}${name}" || log "could not prune ${name} from the bucket" >&2
+                    s3 $RETRY -o /dev/null -X DELETE "$BUCKET_URL/${PREFIX}${name}" || log "could not prune ${name} from the bucket" >&2
                 done
         else
             log "could not list ${DB} in the bucket; nothing pruned there" >&2
