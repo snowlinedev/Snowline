@@ -24,8 +24,8 @@ primary_region = "iad"
   REMOTE_FRONT_UPSTREAM = "http://seans-mac-mini.tail7d31ce.ts.net:8851/remote/mcp/"
   # Optional standby upstream: a second machine serving the same `remote`
   # surface + door on 8851, with its own tag:remote-front grant. Unset = no
-  # failover, no probes. The primary's door must answer the health path with
-  # 200 first (runbook "Standby upstream (failover)"). Example only:
+  # failover, no probes. The primary's door must answer /health with 200
+  # (runbook "Standby upstream (failover)"). Example only:
   # REMOTE_FRONT_STANDBY_UPSTREAM = "http://STANDBY-HOST.tail7d31ce.ts.net:8851/remote/mcp/"
   # REMOTE_FRONT_UPSTREAM_HEALTH_PATH = "/health"
   # Persist client registrations + refresh tokens on the volume so a redeploy

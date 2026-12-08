@@ -295,12 +295,12 @@ What the standby machine needs:
 - Its own Tailscale grant, next to the primary's in §4:
   `{"action": "accept", "src": ["tag:remote-front"], "dst": ["STANDBY-HOST:8851"]}`.
   Without it the front cannot reach the standby and failover produces `502`s.
-- The health path must answer `200` on the port the front can reach. **Today a
-  surface door answers only `/<surface>/mcp` and returns 404 for `/health`**,
-  and the grant does not reach the main port. Until the door also answers the
-  health path, a primary behind a door always probes as down and the front
-  would stay on the standby. Check from the fly machine before setting a
-  standby:
+- The health path must answer `200` on the port the front can reach. A
+  surface door answers `GET /health` itself with `200 {"status": "ok"}`
+  (gateway.md, "Surface doors"), so the default works on a platform new enough
+  to have it. On an older platform the door returns 404 there, the primary
+  always probes as down, and the front would stay on the standby. Check from
+  the fly machine before setting a standby:
   `curl -s -o /dev/null -w '%{http_code}\n' http://PRIMARY-HOST:8851/health`
   must print `200`.
 
