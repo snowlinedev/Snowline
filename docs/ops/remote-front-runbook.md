@@ -253,6 +253,62 @@ curl -s https://<app>.fly.dev/.well-known/oauth-authorization-server | jq .issue
 curl -si https://<app>.fly.dev/mcp | grep -i www-authenticate   # expect a 401 + Bearer
 ```
 
+## 6a. Standby upstream (failover)
+
+By default the front has one upstream, and when that machine is down every
+request gets a `502`. You can name a second machine that serves the same
+surface. The front then moves traffic to it when the primary stops answering,
+and moves it back when the primary is healthy again.
+
+Settings (all optional, all in `env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REMOTE_FRONT_STANDBY_UPSTREAM` | unset | The standby's MCP URL, same shape as `REMOTE_FRONT_UPSTREAM`. Unset means one upstream, no health probes, nothing changes. |
+| `REMOTE_FRONT_UPSTREAM_HEALTH_PATH` | `/health` | Path probed on the primary's `scheme://host:port`. It is not under the MCP path. |
+| `REMOTE_FRONT_PROBE_INTERVAL` | `5` | Seconds between probes. |
+| `REMOTE_FRONT_PROBE_TIMEOUT` | `2` | Seconds before a probe counts as failed. |
+| `REMOTE_FRONT_FAIL_THRESHOLD` | `2` | Failed probes in a row before moving to the standby. |
+| `REMOTE_FRONT_RECOVER_THRESHOLD` | `6` | Good probes in a row before moving back to the primary. |
+
+How it behaves:
+
+- Only the primary is probed. A probe passes only on HTTP 200.
+- With the defaults, the front moves to the standby about 10 seconds after the
+  primary stops answering, and moves back after the primary has been healthy
+  for about 30 seconds. A primary that keeps flapping leaves traffic on the
+  standby.
+- At startup the first probe runs before the front serves anything, so a
+  restart while the primary is down starts on the standby straight away.
+- Each switch is logged at WARNING (`remote-front: FLIP primary -> standby ...`)
+  with the probe counters. Each request's `caller` log line ends with
+  `upstream=primary` or `upstream=standby`, and every proxied response carries
+  an `X-Snowline-Upstream: primary|standby` header.
+- A request that is already running when the front switches finishes on the
+  machine it started on. A request that fails gets a `502`; the front never
+  resends it to the other machine, so a write is never applied twice. The
+  client's own retry goes to whichever machine is current by then.
+
+What the standby machine needs:
+
+- The same `remote` surface (§3) and a surface door on port **8851** (§3a).
+- Its own Tailscale grant, next to the primary's in §4:
+  `{"action": "accept", "src": ["tag:remote-front"], "dst": ["STANDBY-HOST:8851"]}`.
+  Without it the front cannot reach the standby and failover produces `502`s.
+- The health path must answer `200` on the port the front can reach. **Today a
+  surface door answers only `/<surface>/mcp` and returns 404 for `/health`**,
+  and the grant does not reach the main port. Until the door also answers the
+  health path, a primary behind a door always probes as down and the front
+  would stay on the standby. Check from the fly machine before setting a
+  standby:
+  `curl -s -o /dev/null -w '%{http_code}\n' http://PRIMARY-HOST:8851/health`
+  must print `200`.
+
+Writes made on the standby reach the primary through the existing replication
+pairing between the two machines. Nothing in the front is involved in that, and
+nothing about it changes: the standby has to be a paired replica of the
+primary, or writes made during an outage stay on the standby.
+
 ## 7. Add it in Claude.ai (connector walkthrough)
 
 1. Claude.ai → **Settings → Connectors → Add custom connector**.

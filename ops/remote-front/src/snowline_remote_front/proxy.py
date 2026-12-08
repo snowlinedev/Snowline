@@ -2,9 +2,10 @@
 
 This ASGI app is mounted BEHIND the bearer gate (see app.py), so it only ever
 runs for a request that already carried a valid access token — nothing
-unauthenticated reaches the tailnet. It is a transparent HTTP proxy to a single
-fixed upstream URL (`REMOTE_FRONT_UPSTREAM`), preserving MCP's streaming
-semantics:
+unauthenticated reaches the tailnet. It is a transparent HTTP proxy to the
+CURRENT upstream — `REMOTE_FRONT_UPSTREAM` (the primary), or the optional
+`REMOTE_FRONT_STANDBY_UPSTREAM` while the failover prober has the primary marked
+down (failover.py) — preserving MCP's streaming semantics:
 
   - POST (JSON-RPC request) → upstream POST; the upstream's response — a JSON
     body OR a ``text/event-stream`` SSE response — is streamed back verbatim.
@@ -18,6 +19,13 @@ Upstream unreachable (primary down / tailnet severed) → a clean 502, never a
 hang: the CONNECT is bounded (config) while the READ is unbounded (an SSE stream
 is meant to stay open). This module imports neither fly nor tailscale — the
 upstream is just a URL.
+
+The upstream is read ONCE at request start: a request in flight when the
+prober flips finishes against its original upstream. A failed request is a 502
+and is NEVER retried against the other upstream (no double writes; the
+caller's own retry lands wherever the router points by then). The role
+(`primary`/`standby`, never the URL) is on the per-request `caller` log line
+and in the `X-Snowline-Upstream` response header.
 """
 
 from __future__ import annotations
@@ -29,6 +37,8 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
+
+from snowline_remote_front.failover import UpstreamRouter
 
 log = logging.getLogger("snowline_remote_front.proxy")
 
@@ -66,12 +76,18 @@ _STRIP_REQUEST_PREFIXES = ("x-forwarded-",)
 # monkeypatch it down.
 MAX_REQUEST_BODY = 10 * 1024 * 1024
 
+# Response header naming the upstream ROLE (primary/standby) that served the
+# request — never the URL.
+UPSTREAM_HEADER = "x-snowline-upstream"
+
 # On the way back, `content-type` is carried via StreamingResponse's media_type,
 # and the framing headers are recomputed by the ASGI server — so we drop them to
 # avoid duplicate/contradictory values. Everything else (notably `mcp-session-id`
-# and `mcp-protocol-version`) passes through.
+# and `mcp-protocol-version`) passes through. Our own `x-snowline-upstream` is
+# dropped from the upstream's headers and set by the front.
 _STRIP_RESPONSE_HEADERS = frozenset(
     {
+        UPSTREAM_HEADER,
         "content-type",
         "content-length",
         "content-encoding",
@@ -140,16 +156,19 @@ def _describe_caller(scope: Scope, headers, body: bytes | None) -> str:
 
 
 class UpstreamProxy:
-    """ASGI app that proxies one request to the fixed upstream URL.
+    """ASGI app that proxies one request to the router's current upstream.
 
     The httpx client is looked up from the ASGI app state at request time (set in
     the app lifespan), so a single pooled client — with the right connect/read
     timeouts — is shared across requests and torn down on shutdown."""
 
-    def __init__(self, upstream_url: str) -> None:
-        self._upstream_url = upstream_url
+    def __init__(self, router: UpstreamRouter) -> None:
+        self._router = router
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The upstream is fixed HERE, at request start: a flip while this
+        # request is in flight does not move it.
+        role, upstream_url = self._router.current()
         request = Request(scope, receive)
         method = scope["method"]
         client: httpx.AsyncClient = scope["app"].state.upstream_client
@@ -174,11 +193,16 @@ class UpstreamProxy:
                 chunks.append(chunk)
             body = b"".join(chunks)
 
-        log.info("caller %s %s", method, _describe_caller(scope, request.headers, body))
+        log.info(
+            "caller %s %s upstream=%s",
+            method,
+            _describe_caller(scope, request.headers, body),
+            role,
+        )
 
         upstream_request = client.build_request(
             method,
-            self._upstream_url,
+            upstream_url,
             headers=_forward_request_headers(request.headers),
             content=body,
         )
@@ -189,14 +213,19 @@ class UpstreamProxy:
             # Primary down / tailnet path down: a clean upstream error, not a
             # hang (issue #120 acceptance). Detail goes to the LOG only — the
             # exception text carries the tailnet hostname, which must not leak
-            # into a public-facing response body.
-            log.warning("remote-front: upstream %s unreachable: %s", self._upstream_url, exc)
+            # into a public-facing response body. NO retry against the other
+            # upstream: a request that may have reached the first is never
+            # sent twice.
+            log.warning(
+                "remote-front: upstream %s (%s) unreachable: %s", role, upstream_url, exc
+            )
             response = JSONResponse(
                 {
                     "error": "upstream_unavailable",
                     "error_description": "upstream gateway unreachable",
                 },
                 status_code=502,
+                headers={UPSTREAM_HEADER: role},
             )
             await response(scope, receive, send)
             return
@@ -208,10 +237,12 @@ class UpstreamProxy:
             finally:
                 await upstream_response.aclose()
 
+        headers = _forward_response_headers(upstream_response.headers)
+        headers[UPSTREAM_HEADER] = role
         response = StreamingResponse(
             body_stream(),
             status_code=upstream_response.status_code,
-            headers=_forward_response_headers(upstream_response.headers),
+            headers=headers,
             media_type=upstream_response.headers.get("content-type"),
         )
         await response(scope, receive, send)

@@ -10,10 +10,19 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import os
 import secrets
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
+
+from snowline_remote_front.failover import (
+    DEFAULT_FAIL_THRESHOLD,
+    DEFAULT_HEALTH_PATH,
+    DEFAULT_PROBE_INTERVAL,
+    DEFAULT_PROBE_TIMEOUT,
+    DEFAULT_RECOVER_THRESHOLD,
+)
 
 log = logging.getLogger("snowline_remote_front.config")
 
@@ -88,6 +97,16 @@ def _parse_cidrs(
     return tuple(networks)
 
 
+def _check_upstream_url(key: str, value: str) -> None:
+    """An upstream that the prober derives a health URL from must be an
+    absolute http(s) URL with a host and no query/fragment."""
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"{key}={value!r} is not an absolute http(s) URL")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{key}={value!r} must not carry a query or fragment")
+
+
 @dataclass(frozen=True)
 class Config:
     # The public OAuth issuer / authorization-server base URL, fly-terminated
@@ -142,6 +161,49 @@ class Config:
     # app (REMOTE_FRONT_CLIENT_IP_HEADER; fly.io: Fly-Client-IP). Unset → the
     # socket peer. Only name a header the proxy itself sets.
     client_ip_header: str | None = None
+    # Optional STANDBY upstream (REMOTE_FRONT_STANDBY_UPSTREAM): a second
+    # machine serving the same surface. None (unset) = single upstream, no
+    # prober — exactly the pre-failover behaviour. See failover.py.
+    standby_upstream_url: str | None = None
+    # Probe path on each upstream's scheme://host:port (NOT under the MCP path).
+    upstream_health_path: str = DEFAULT_HEALTH_PATH
+    probe_interval: float = DEFAULT_PROBE_INTERVAL
+    probe_timeout: float = DEFAULT_PROBE_TIMEOUT
+    fail_threshold: int = DEFAULT_FAIL_THRESHOLD
+    recover_threshold: int = DEFAULT_RECOVER_THRESHOLD
+
+    def __post_init__(self) -> None:
+        # Failover knobs are validated whether or not a standby is set, so a
+        # typo is caught at boot rather than on the day the standby is added.
+        if not self.upstream_health_path.startswith("/"):
+            raise ConfigError(
+                f"REMOTE_FRONT_UPSTREAM_HEALTH_PATH={self.upstream_health_path!r} "
+                "must be an absolute path starting with '/'"
+            )
+        if any(ch in self.upstream_health_path for ch in "?# "):
+            raise ConfigError(
+                f"REMOTE_FRONT_UPSTREAM_HEALTH_PATH={self.upstream_health_path!r} "
+                "must be a bare path (no query, fragment or spaces)"
+            )
+        if not all(
+            math.isfinite(v) and v > 0 for v in (self.probe_interval, self.probe_timeout)
+        ):
+            raise ConfigError(
+                "REMOTE_FRONT_PROBE_INTERVAL and REMOTE_FRONT_PROBE_TIMEOUT must be "
+                "finite numbers > 0"
+            )
+        if self.fail_threshold < 1 or self.recover_threshold < 1:
+            raise ConfigError(
+                "REMOTE_FRONT_FAIL_THRESHOLD and REMOTE_FRONT_RECOVER_THRESHOLD must be >= 1"
+            )
+        if self.standby_upstream_url is not None:
+            _check_upstream_url("REMOTE_FRONT_UPSTREAM", self.upstream_url)
+            _check_upstream_url("REMOTE_FRONT_STANDBY_UPSTREAM", self.standby_upstream_url)
+            if self.standby_upstream_url.rstrip("/") == self.upstream_url.rstrip("/"):
+                raise ConfigError(
+                    "REMOTE_FRONT_STANDBY_UPSTREAM is the same URL as "
+                    "REMOTE_FRONT_UPSTREAM — a standby must be a different machine"
+                )
 
     @property
     def resource_path(self) -> str:
@@ -160,6 +222,15 @@ class Config:
                     f"{key} is required (see docs/ops/remote-front-runbook.md)"
                 )
             return val
+
+        def number(key: str, default, cast):
+            raw = env.get(key, "").strip()
+            if not raw:
+                return default
+            try:
+                return cast(raw)
+            except ValueError:
+                raise ConfigError(f"{key}={raw!r} is not a valid number") from None
 
         issuer = required("REMOTE_FRONT_ISSUER_URL").rstrip("/")
         resource = env.get("REMOTE_FRONT_RESOURCE_URL", "").strip() or f"{issuer}/mcp"
@@ -202,4 +273,20 @@ class Config:
             ),
             client_ip_header=env.get("REMOTE_FRONT_CLIENT_IP_HEADER", "").strip()
             or None,
+            standby_upstream_url=env.get("REMOTE_FRONT_STANDBY_UPSTREAM", "").strip()
+            or None,
+            upstream_health_path=env.get("REMOTE_FRONT_UPSTREAM_HEALTH_PATH", "").strip()
+            or DEFAULT_HEALTH_PATH,
+            probe_interval=number(
+                "REMOTE_FRONT_PROBE_INTERVAL", DEFAULT_PROBE_INTERVAL, float
+            ),
+            probe_timeout=number(
+                "REMOTE_FRONT_PROBE_TIMEOUT", DEFAULT_PROBE_TIMEOUT, float
+            ),
+            fail_threshold=number(
+                "REMOTE_FRONT_FAIL_THRESHOLD", DEFAULT_FAIL_THRESHOLD, int
+            ),
+            recover_threshold=number(
+                "REMOTE_FRONT_RECOVER_THRESHOLD", DEFAULT_RECOVER_THRESHOLD, int
+            ),
         )
