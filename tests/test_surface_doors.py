@@ -110,6 +110,38 @@ def test_door_passes_only_the_surface_route(path, allowed):
         assert "inner" not in resp.text
 
 
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_door_answers_its_own_health_probe(method):
+    """The door answers `/health` itself (never the inner app's `/health`),
+    with a status and nothing else."""
+    door = SurfaceDoor(_inner(), "remote")
+
+    async def go():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=door), base_url="http://door"
+        ) as client:
+            return await client.request(method, "/health")
+
+    resp = anyio.run(go)
+    assert resp.status_code == 200
+    assert "inner" not in resp.text
+    if method == "GET":
+        assert resp.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("path", ["/health/", "/health/x", "/Health", "/remote/health"])
+def test_door_health_is_exact_path_only(path):
+    door = SurfaceDoor(_inner(), "remote")
+
+    async def go():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=door), base_url="http://door"
+        ) as client:
+            return await client.get(path)
+
+    assert anyio.run(go).status_code == 404
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
