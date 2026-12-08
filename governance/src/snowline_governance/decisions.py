@@ -25,6 +25,7 @@ scope (which is platform-owned, in another DB).
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from sqlalchemy import select
@@ -184,6 +185,126 @@ def flag_row(row: dict, review: RemoteDecisionReview | None) -> dict:
     return row
 
 
+# --- decision-write safety (snowlinedev/Snowline#200) ------------------------
+# THE INCIDENT: a `supersede_decision` call landed with the rationale AND literal
+# tool-call XML absorbed into the `decision` field (a closing tag, then a
+# `<parameter name="rationale">` tag, then the rationale text), with `rationale`
+# stored NULL. Decisions are append-only, so the only repair was to supersede
+# the bad row, leaving a permanent junk node in the DAG. So a write whose text
+# carries leaked tool-call markup is REFUSED before anything is stored.
+#
+# Each pattern targets the leak shape narrowly, so ordinary text that mentions
+# XML, HTML (`<br>`), generics (`List<int>`) or markdown is never refused. All
+# are case-insensitive. `allow_markup=True` (main surface only) skips them.
+LEAKED_MARKUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # A tag named after this tool's own text parameters. Closing tags are never
+    # placeholders, so all four names are refused. Opening tags only for
+    # `decision`/`rationale`: `<scope>` is a common placeholder in prose
+    # ("`<scope>:<name>`").
+    (
+        "closing tag named after a tool parameter",
+        re.compile(r"</\s*(?:decision|rationale|scope|prior_decision_id)\s*>", re.I),
+    ),
+    (
+        "opening tag named after a tool parameter",
+        re.compile(r"<\s*(?:decision|rationale)\s*>", re.I),
+    ),
+    # The function-call parameter wrapper itself.
+    ("tool-call parameter tag", re.compile(r"<\s*parameter\s+name\s*=", re.I)),
+    ("tool-call parameter closing tag", re.compile(r"</\s*parameter\s*>", re.I)),
+    # The invocation wrapper (`<invoke ...>` / `</invoke>`).
+    ("tool-call invoke tag", re.compile(r"</?\s*invoke(?:\s|>)", re.I)),
+    # Namespaced and block wrappers around tool calls — tag form only, so the
+    # bare words in prose are fine.
+    ("namespaced tool-call tag", re.compile(r"</?\s*antml:", re.I)),
+    ("function-calls wrapper tag", re.compile(r"</?\s*function_calls\s*>", re.I)),
+)
+
+# Only checked when `rationale` is empty: `decision` contains `rationale`
+# followed by tag or JSON-key punctuation (`rationale>`, `rationale">`,
+# `"rationale":`) — the trace of a rationale pasted INTO the decision. A plain
+# "Rationale:" line or the word in a sentence does not match.
+PASTED_RATIONALE_PATTERN = re.compile(
+    r"rationale[\"']?\s*>|[\"']rationale[\"']\s*:", re.I
+)
+
+_MARKUP_GUIDANCE = (
+    "Nothing was stored. Pass `decision` and `rationale` as separate plain-text "
+    "arguments, with no tool-call markup inside either one."
+)
+_ALLOW_MARKUP_HINT = (
+    " If this markup is genuinely part of the decision text, the main-surface "
+    "record_decision and supersede_decision accept allow_markup=true."
+)
+
+
+class DecisionMarkupError(ValueError):
+    """A decision write was refused because `decision` or `rationale` carries
+    leaked tool-call markup (snowlinedev/Snowline#200). Nothing was stored."""
+
+
+def _fragment(text: str, start: int, end: int, pad: int = 30) -> str:
+    """A short quote of the offending markup with a little context."""
+    lo, hi = max(0, start - pad), min(len(text), end + pad)
+    frag = text[lo:hi].replace("\n", "\\n")
+    return ("…" if lo > 0 else "") + frag + ("…" if hi < len(text) else "")
+
+
+def check_decision_text(
+    decision: str | None,
+    rationale: str | None,
+    *,
+    allow_markup: bool = False,
+    offer_escape_hatch: bool = True,
+) -> None:
+    """Raise `DecisionMarkupError` if `decision`/`rationale` look like a
+    mangled tool call (see `LEAKED_MARKUP_PATTERNS`). Call BEFORE any write.
+    `offer_escape_hatch=False` drops the `allow_markup` hint from the message
+    (the remote surface has no such parameter)."""
+    if allow_markup:
+        return
+    hint = _ALLOW_MARKUP_HINT if offer_escape_hatch else ""
+    for field, text in (("decision", decision), ("rationale", rationale)):
+        if not text:
+            continue
+        for label, pattern in LEAKED_MARKUP_PATTERNS:
+            m = pattern.search(text)
+            if m:
+                raise DecisionMarkupError(
+                    f"Refused: `{field}` contains what looks like leaked "
+                    f"tool-call markup ({label}): \"{_fragment(text, m.start(), m.end())}\". "
+                    f"{_MARKUP_GUIDANCE}{hint}"
+                )
+    if decision and not (rationale and rationale.strip()):
+        m = PASTED_RATIONALE_PATTERN.search(decision)
+        if m:
+            raise DecisionMarkupError(
+                "Refused: `rationale` is empty but `decision` contains what "
+                "looks like a pasted rationale field: "
+                f"\"{_fragment(decision, m.start(), m.end())}\". {_MARKUP_GUIDANCE}{hint}"
+            )
+
+
+# The write result echoes the stored `decision` in full up to this many
+# characters (remote decisions are capped at 4,000; main ones may be longer).
+# Past it, `decision_full` is cut and `decision_full_truncated` is true.
+DECISION_ECHO_MAX = 16_000
+
+
+def _write_echo(row: Decision) -> dict:
+    """The fields that let a caller verify a write from its result alone:
+    the stored decision text in full (bounded, with an explicit flag), its
+    length, and whether a rationale was stored and how long it is."""
+    text = row.decision or ""
+    return {
+        "decision_full": text[:DECISION_ECHO_MAX],
+        "decision_full_truncated": len(text) > DECISION_ECHO_MAX,
+        "decision_chars": len(text),
+        "rationale_stored": bool(row.rationale),
+        "rationale_chars": len(row.rationale or ""),
+    }
+
+
 def _decision_summary(text: str, limit: int = 200) -> str:
     """The first line of a decision statement, clamped — the 'header' view."""
     first = (text or "").strip().split("\n", 1)[0].strip()
@@ -302,6 +423,7 @@ def record_decision(
     rationale: str | None = None,
     *,
     from_remote: bool = False,
+    allow_markup: bool = False,
 ) -> dict:
     """Record a design/planning decision against a scope.
 
@@ -311,7 +433,16 @@ def record_decision(
 
     `from_remote=True` (the public `remote` surface) also inserts an
     UNCONFIRMED review row in this same transaction (work item 4a5c16d8).
+
+    Refuses (`DecisionMarkupError`, nothing stored) text carrying leaked
+    tool-call markup unless `allow_markup` (#200). Every graduation path
+    records through here, so they are covered too. The result carries the
+    write echo (`decision_full`, `rationale_stored`, ...; see `_write_echo`).
     """
+    check_decision_text(
+        decision, rationale, allow_markup=allow_markup,
+        offer_escape_hatch=not from_remote,
+    )
     sid = scope_id if isinstance(scope_id, uuid.UUID) else uuid.UUID(str(scope_id))
     row = Decision(
         scope_id=sid,
@@ -338,6 +469,7 @@ def record_decision(
         "decision": _decision_summary(row.decision),
         "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None,
         "supersedes": None,
+        **_write_echo(row),
     }
     if from_remote:
         review = RemoteDecisionReview(decision_id=row.id, state=REVIEW_UNCONFIRMED)
@@ -356,6 +488,8 @@ def supersede_decision(
     decision: str,
     rationale: str | None = None,
     scope: str | None = None,
+    *,
+    allow_markup: bool = False,
 ) -> dict:
     """Record a new decision that supersedes an existing one. The prior row stays
     in the table for audit; future reads return only the new leaf by default.
@@ -363,7 +497,11 @@ def supersede_decision(
     `scope` is optional and defaults to the prior decision's scope. Passing a
     `scope` slug different from the prior's raises — supersession is an
     intra-scope edit, not a cross-scope rewrite. Chains extend by one link.
+
+    Refuses leaked tool-call markup exactly as `record_decision` does (#200),
+    before the prior is even looked up; the result carries the same echo.
     """
+    check_decision_text(decision, rationale, allow_markup=allow_markup)
     try:
         prior_uuid = uuid.UUID(str(prior_decision_id))
     except (ValueError, AttributeError) as exc:
@@ -407,6 +545,7 @@ def supersede_decision(
         "decision": _decision_summary(row.decision),
         "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None,
         "supersedes": str(prior.id),
+        **_write_echo(row),
     }
 
 

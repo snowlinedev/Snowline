@@ -420,7 +420,13 @@ def build_main_surface(
         instructions=_MAIN_INSTRUCTIONS,
     )
 
-    def _record_decision_sync(scope: str, decision: str, rationale: str | None):
+    def _record_decision_sync(
+        scope: str, decision: str, rationale: str | None, allow_markup: bool
+    ):
+        # Refuse leaked markup before the scope lookup: nothing is stored.
+        decisions.check_decision_text(
+            decision, rationale, allow_markup=allow_markup
+        )
         sc = client.resolve(scope)
         if sc is None:
             raise ScopeNotFoundError(
@@ -433,20 +439,35 @@ def build_main_surface(
                 scope_id=sc["id"],
                 decision=decision,
                 rationale=rationale,
+                allow_markup=allow_markup,
             )
 
     @mcp.tool()
     async def record_decision(
-        scope: str, decision: str, rationale: str | None = None
+        scope: str,
+        decision: str,
+        rationale: str | None = None,
+        allow_markup: bool = False,
     ) -> dict:
         """Record a design/planning decision against a scope (a Snowline slug,
-        `owner/repo` or an initiative/component slug). The scope is resolved
-        against the platform; the decision references it by a soft reference.
-        Always creates a fresh leaf — to OVERRIDE an existing decision use
-        `supersede_decision` so the two are linked.
+        `owner/repo` or an initiative/component slug). Always creates a fresh
+        leaf; to OVERRIDE an existing decision use `supersede_decision` so the
+        two are linked.
+
+        Decisions are permanent: they cannot be edited or deleted. Put the
+        decision itself in `decision` and the why in `rationale`, as two
+        separate plain-text arguments. A write whose text contains tool-call
+        markup (for example `</decision>`, `<parameter name=`, `</parameter>`)
+        is refused and nothing is stored. `allow_markup=true` skips that check,
+        for the rare decision whose text genuinely needs such a tag.
+
+        Check the result before moving on: `decision_full` is the stored text
+        in full (`decision_full_truncated` is true only past 16,000
+        characters), `decision` is the one-line summary, and
+        `rationale_stored` / `rationale_chars` say whether a rationale landed.
         """
         return await anyio.to_thread.run_sync(
-            _record_decision_sync, scope, decision, rationale
+            _record_decision_sync, scope, decision, rationale, allow_markup
         )
 
     def _supersede_decision_sync(
@@ -454,10 +475,12 @@ def build_main_surface(
         decision: str,
         rationale: str | None,
         scope: str | None,
+        allow_markup: bool,
     ):
         with session_scope() as session:
             return decisions.supersede_decision(
-                session, prior_decision_id, decision, rationale, scope
+                session, prior_decision_id, decision, rationale, scope,
+                allow_markup=allow_markup,
             )
 
     @mcp.tool()
@@ -466,14 +489,28 @@ def build_main_surface(
         decision: str,
         rationale: str | None = None,
         scope: str | None = None,
+        allow_markup: bool = False,
     ) -> dict:
         """Record a new decision that SUPERSEDES an existing one (linking them in
         the supersession DAG). The prior row stays for audit; reads return only
         the new leaf by default. Supersession is intra-scope: `scope` defaults to
         the prior's and passing a different one raises.
+
+        The new decision is permanent too. Put the decision in `decision` and
+        the why in `rationale`, as two separate plain-text arguments. A write
+        whose text contains tool-call markup (for example `</decision>`,
+        `<parameter name=`, `</parameter>`) is refused and nothing is stored.
+        `allow_markup=true` skips that check, for the rare decision whose text
+        genuinely needs such a tag.
+
+        Check the result before moving on: `decision_full` is the stored text
+        in full (`decision_full_truncated` is true only past 16,000
+        characters), `decision` is the one-line summary, and
+        `rationale_stored` / `rationale_chars` say whether a rationale landed.
         """
         return await anyio.to_thread.run_sync(
-            _supersede_decision_sync, prior_decision_id, decision, rationale, scope
+            _supersede_decision_sync,
+            prior_decision_id, decision, rationale, scope, allow_markup,
         )
 
     def _mark_decisions_compatible_sync(decision_id: str, other_id: str):
@@ -1049,6 +1086,13 @@ def build_remote_surface(
         characters and `rationale` at most 8,000. The stored rationale is
         marked as recorded through the remote surface, and the decision stays
         unconfirmed until the owner reviews it.
+
+        Put the decision in `decision` and the why in `rationale`, as two
+        separate plain-text arguments. A write whose text contains tool-call
+        markup (for example `</decision>`, `<parameter name=`, `</parameter>`)
+        is refused and nothing is stored. The result echoes the stored text in
+        `decision_full`, and `rationale_stored` / `rationale_chars` describe
+        the stored rationale (which includes the remote marker).
         """
         if not decision or not decision.strip():
             raise ValueError("decision must not be empty")
@@ -1062,6 +1106,11 @@ def build_remote_surface(
                 f"rationale is {len(rationale)} characters; the remote surface "
                 f"accepts at most {REMOTE_RATIONALE_MAX}"
             )
+        # Check the caller's own text BEFORE the remote marker is appended (the
+        # marker would otherwise hide an empty rationale). No escape hatch here.
+        decisions.check_decision_text(
+            decision, rationale, offer_escape_hatch=False
+        )
         return await anyio.to_thread.run_sync(
             _record_decision_sync, scope, decision.strip(), rationale
         )
