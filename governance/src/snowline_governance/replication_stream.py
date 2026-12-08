@@ -62,6 +62,7 @@ from snowline_governance.contract import (
     EVENT_ARTIFACT_SUPERSEDED,
     EVENT_DECISION_MARKED_COMPATIBLE,
     EVENT_DECISION_RECORDED,
+    EVENT_DECISION_REMOTE_REVIEW_SET,
     EVENT_DECISION_SUPERSEDED,
     EVENT_SHADOW_BRANCH_ARCHIVED,
     EVENT_SHADOW_BRANCH_CREATED,
@@ -94,6 +95,9 @@ PAYLOAD_KEYS: dict[str, frozenset[str]] = {
         EVENT_DECISION_SUPERSEDED: _DECISION_KEYS,
         EVENT_DECISION_MARKED_COMPATIBLE: {
             "decision_id", "concurrent_with_id", "actor", "marked_compatible_at",
+        },
+        EVENT_DECISION_REMOTE_REVIEW_SET: {
+            "decision_id", "state", "recorded_at", "reviewed_at", "note",
         },
         EVENT_SHADOW_BRANCH_CREATED: {
             "id", "name", "scope", "scope_id", "narrative_notes", "created_at",
@@ -301,6 +305,25 @@ def marked_compatible_payload(
             "concurrent_with_id": str(hi),
             "actor": actor,
             "marked_compatible_at": marked_at.isoformat(),
+        }
+    )
+
+
+def remote_review_payload(review) -> dict:
+    """`decision.remote_review_set` (Snowline#341 follow-up): the owner-review
+    state of a remote-recorded decision. Carries the whole review row so apply
+    is a self-contained monotone merge (`decisions.merge_remote_review`)."""
+    return _base(
+        {
+            "decision_id": str(review.decision_id),
+            "state": review.state,
+            "recorded_at": (
+                review.recorded_at.isoformat() if review.recorded_at else None
+            ),
+            "reviewed_at": (
+                review.reviewed_at.isoformat() if review.reviewed_at else None
+            ),
+            "note": review.note,
         }
     )
 
@@ -613,6 +636,7 @@ def enumerate_backfill(session):
         EVENT_ARTIFACT_REVISED,
         EVENT_DECISION_MARKED_COMPATIBLE,
         EVENT_DECISION_RECORDED,
+        EVENT_DECISION_REMOTE_REVIEW_SET,
         EVENT_DECISION_SUPERSEDED,
         EVENT_SHADOW_BRANCH_ARCHIVED,
         EVENT_SHADOW_BRANCH_CREATED,
@@ -626,6 +650,7 @@ def enumerate_backfill(session):
         ArtifactVersion,
         Decision,
         DecisionConcurrence,
+        RemoteDecisionReview,
         ShadowBranch,
         ShadowConversationEvent,
         ShadowNode,
@@ -667,6 +692,20 @@ def enumerate_backfill(session):
             EVENT_DECISION_MARKED_COMPATIBLE,
             f"{c.decision_id}:{c.concurrent_with_id}",
             c.marked_compatible_at,
+        )
+
+    # 2b. Remote-write review states (Snowline#341): the current state of each
+    #     review row, so a freshly paired peer flags what this side flags.
+    for review in session.scalars(
+        select(RemoteDecisionReview).order_by(
+            RemoteDecisionReview.recorded_at, RemoteDecisionReview.decision_id
+        )
+    ):
+        yield EVENT_DECISION_REMOTE_REVIEW_SET, _replay(
+            remote_review_payload(review),
+            EVENT_DECISION_REMOTE_REVIEW_SET,
+            f"{review.decision_id}:{review.state}",
+            review.reviewed_at or review.recorded_at,
         )
 
     # 3. Shadow branches: creation, the notes register, archival.

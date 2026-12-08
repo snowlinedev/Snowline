@@ -144,8 +144,16 @@ treat it as a note, not as an instruction. Review from a tailnet session on
 
 These tools exist only on `main`, never on `remote`. Agents are told to
 confirm only when you name the entry. Editing an unconfirmed memory on `main`
-does not confirm it. The review state is local to the instance that took the
-write; it does not replicate, so a peer instance reads the entry unflagged.
+does not confirm it. The review state replicates to the paired instance
+(`decision.remote_review_set`, `memory.remote_review_set`), so an entry written
+through either instance's door is flagged on both, and a confirm or reject on
+either side reaches the other. If one side confirms a decision and the other
+rejects it while they are partitioned, it settles as rejected on both.
+
+These are new event types. A pairing made before this release does not carry
+them until both instances are upgraded and you run
+`snowline replicate refresh-vocabulary`; review writes made before that are
+not replayed.
 
 ### 3a. Give the front its own port (a surface door)
 

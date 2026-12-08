@@ -110,11 +110,11 @@ class RemoteMemoryReview(Base):
     surface (`confirm_remote_memory`) or rejects it (`reject_remote_memory`,
     which forgets the memory and drops this row).
 
-    A LOCAL side table keyed by the register `name` — deliberately NOT a column
-    on `memories` and NOT part of any replication payload: the review is this
-    instance's owner judgment about a write that arrived through this
-    instance's public door, and the replicated register contract stays
-    unchanged. A replicated `memory.set` for the name leaves the row alone."""
+    A side table keyed by the register `name`, deliberately NOT a column on
+    `memories`: the `memory.set` register contract stays unchanged. The review
+    state replicates on its own event (`memory.remote_review_set`), so the
+    paired instance flags the same memories. A replicated `memory.set` for the
+    name leaves the row alone; a winning replicated tombstone drops it."""
 
     __tablename__ = "remote_memory_reviews"
 
