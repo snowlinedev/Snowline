@@ -800,6 +800,7 @@ def revise_artifact(
     milestone: str | None = None,
     milestone_client: MilestoneClient | None = None,
     allow_terminal_milestone: bool = False,
+    metadata_only: bool = False,
 ) -> dict:
     """Create a new version of an artifact (spec §4.2). `relation` is `refines`
     (the normal improve) or `pivot` (a redirection — kept as a branch off its
@@ -818,11 +819,23 @@ def revise_artifact(
     `milestone` is an optional release milestone REF stamped on THIS version
     (per-version, not inherited). With a `milestone_client` it is resolved to its
     CANONICAL address; a bare ref resolves against the artifact's single governing
-    scope; a terminal milestone needs `allow_terminal_milestone=True`."""
+    scope; a terminal milestone needs `allow_terminal_milestone=True`.
+
+    A revision with no `body_snapshot` mints a version with EMPTY content, and
+    versions are permanent, so it is refused unless the caller passes
+    `metadata_only=True` (e.g. a milestone re-stamp or a summary-only version)."""
     a = _require_artifact(session, artifact_id)
     if relation not in ARTIFACT_RELATIONS:
         raise ValueError(
             f"relation must be one of {list(ARTIFACT_RELATIONS)}, got {relation!r}"
+        )
+    if (body_snapshot is None or not body_snapshot.strip()) and not metadata_only:
+        raise ValueError(
+            "revise_artifact needs the new content: pass it as `body_snapshot` "
+            "(or its alias `body`). A revision with no content would create a "
+            "permanent empty version. If this revision is deliberately "
+            "metadata-only (e.g. only a milestone or summary change), pass "
+            "`metadata_only=True`."
         )
     # Bare-name milestone context = the artifact's SINGLE governing scope (§6.1.1).
     gov_slugs = _governs(session, a.id)

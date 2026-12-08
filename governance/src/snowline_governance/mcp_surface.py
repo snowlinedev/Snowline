@@ -806,7 +806,7 @@ def build_main_surface(
 
     def _revise_artifact_sync(
         artifact_id, relation, supersedes, body_snapshot, summary, milestone,
-        allow_terminal_milestone,
+        allow_terminal_milestone, metadata_only,
     ):
         with session_scope() as session:
             return artifacts.revise_artifact(
@@ -819,6 +819,7 @@ def build_main_surface(
                 milestone=milestone,
                 milestone_client=mclient,
                 allow_terminal_milestone=allow_terminal_milestone,
+                metadata_only=metadata_only,
             )
 
     @mcp.tool()
@@ -830,10 +831,20 @@ def build_main_surface(
         summary: str | None = None,
         milestone: str | None = None,
         allow_terminal_milestone: bool = False,
+        body: str | None = None,
+        metadata_only: bool = False,
     ) -> dict:
         """Create a new version of an artifact. `relation` is `refines` (normal
         improve) or `pivot` (a redirection kept as a branch). `body_snapshot` is
-        the new inline content; `summary` a one-line "why this version".
+        the new inline content; `body` is an alias for it (the name
+        `register_artifact` uses). Pass one, or both with the same value; two
+        different values are refused. `summary` a one-line "why this version".
+
+        A revision MUST carry content. With neither `body_snapshot` nor `body`
+        the call is refused, because a version with empty content is permanent.
+        To deliberately make a metadata-only revision (no new content, e.g. just
+        a milestone stamp or summary), pass `metadata_only=True`.
+        Unknown parameters are rejected with an error listing the valid ones.
 
         `supersedes` defaults to the current CANONICAL version — the leaf of the
         eligible subgraph, NOT the DAG leaf which may be a pending draft (§6.1.4).
@@ -843,10 +854,16 @@ def build_main_surface(
         milestone REF stamped on THIS version — RESOLVED to its canonical address
         (bare names resolve against the artifact's single governing scope);
         terminal milestones need `allow_terminal_milestone=True`."""
+        if body is not None and body_snapshot is not None and body != body_snapshot:
+            raise ValueError(
+                "both `body` and `body_snapshot` were given with different "
+                "values; they are the same parameter — pass only one"
+            )
+        content = body_snapshot if body_snapshot is not None else body
         return await anyio.to_thread.run_sync(
             _revise_artifact_sync,
-            artifact_id, relation, supersedes, body_snapshot, summary, milestone,
-            allow_terminal_milestone,
+            artifact_id, relation, supersedes, content, summary, milestone,
+            allow_terminal_milestone, metadata_only,
         )
 
     def _resolve_artifact_sync(artifact_id, version_id):

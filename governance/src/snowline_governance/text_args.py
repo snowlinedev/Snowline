@@ -12,8 +12,9 @@ policy set) arrived as a dict and failed validation; a rationale reading
 `install_text_safe_pre_parse(mcp)` swaps each registered tool's metadata for a
 subclass that hands FastMCP's own pre-parse only the arguments whose param can
 hold something other than plain text. Text params reach the tool exactly as
-sent, including an explicit `null`. Call it once, after every tool is
-registered.
+sent, including an explicit `null`. It also rejects
+unknown parameters (see `_reject_unknown`) on every tool of the surface, read
+and write alike. Call it once, after every tool is registered.
 """
 
 from __future__ import annotations
@@ -51,6 +52,24 @@ def is_text_only(annotation: Any) -> bool:
     return False
 
 
+def _reject_unknown(meta: FuncMetadata, data: dict[str, Any]) -> None:
+    """FastMCP's argument model silently drops parameters it does not know, so
+    a misnamed one (`body=` for `body_snapshot=`) ran the tool without it and
+    reported success. Refuse instead, naming the stray and the valid ones."""
+    valid: set[str] = set()
+    for name, info in meta.arg_model.model_fields.items():
+        valid.add(name)
+        if info.alias:
+            valid.add(info.alias)
+    unknown = sorted(k for k in data if k not in valid)
+    if unknown:
+        raise ValueError(
+            f"unknown parameter{'s' if len(unknown) > 1 else ''} "
+            f"{', '.join(repr(k) for k in unknown)}; valid parameters: "
+            f"{', '.join(sorted(valid))}. Nothing was changed."
+        )
+
+
 class TextSafeFuncMetadata(FuncMetadata):
     """`FuncMetadata` whose JSON pre-parse never touches a text-only param.
     Everything else goes through FastMCP's own `pre_parse_json` unchanged."""
@@ -58,6 +77,7 @@ class TextSafeFuncMetadata(FuncMetadata):
     _text_keys: frozenset[str] = PrivateAttr(default=frozenset())
 
     def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(self, data)
         decodable = {k: v for k, v in data.items() if k not in self._text_keys}
         return {**data, **super().pre_parse_json(decodable)}
 
