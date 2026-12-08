@@ -18,6 +18,8 @@ runs and is fully testable against a mock upstream.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -37,6 +39,7 @@ from mcp.server.auth.routes import (
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 
 from snowline_remote_front.config import Config
+from snowline_remote_front.failover import UpstreamRouter, probe_loop, probe_once
 from snowline_remote_front.login import login_routes
 from snowline_remote_front.provider import RemoteFrontProvider
 from snowline_remote_front.source_ip import SourceIPAllowlist
@@ -109,8 +112,15 @@ def create_app(
     # Mount, which would force a /mcp/ sub-path + trailing-slash redirect):
     # Starlette serves a non-function endpoint as a raw ASGI app, so the
     # auth+proxy chain runs directly on GET/POST/DELETE to /mcp.
+    router = UpstreamRouter(
+        config.upstream_url,
+        config.standby_upstream_url,
+        health_path=config.upstream_health_path,
+        fail_threshold=config.fail_threshold,
+        recover_threshold=config.recover_threshold,
+    )
     proxy = RequireAuthMiddleware(
-        UpstreamProxy(config.upstream_url),
+        UpstreamProxy(router),
         required_scopes=[],
         resource_metadata_url=resource_metadata_url,
     )
@@ -131,9 +141,29 @@ def create_app(
         app.state.upstream_client = upstream_client or build_upstream_client(
             connect_timeout=config.upstream_connect_timeout
         )
+        task: asyncio.Task | None = None
+        if router.failover_enabled:
+            client = app.state.upstream_client
+
+            async def probe() -> bool:
+                return await probe_once(
+                    client, router.primary_health_url, config.probe_timeout
+                )
+
+            # The boot probe runs BEFORE serving and seeds the initial upstream.
+            router.seed(await probe())
+            task = asyncio.create_task(
+                probe_loop(router, probe, interval=config.probe_interval),
+                name="remote-front-prober",
+            )
+        app.state.prober_task = task
         try:
             yield
         finally:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             # Only close a client we created; an injected one is the caller's.
             if upstream_client is None:
                 await app.state.upstream_client.aclose()
@@ -166,6 +196,8 @@ def create_app(
     # is None here and the lifespan builds + owns the pooled client.
     app.state.provider = provider
     app.state.store = store
+    app.state.upstream_router = router
+    app.state.prober_task = None
     if upstream_client is not None:
         app.state.upstream_client = upstream_client
     return app
