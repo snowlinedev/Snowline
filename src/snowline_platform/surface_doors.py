@@ -86,8 +86,18 @@ def parse_surface_doors(
     return tuple(doors)
 
 
+# The door's own liveness path (see `SurfaceDoor`).
+DOOR_HEALTH_PATH = "/health"
+
+
 class SurfaceDoor:
     """ASGI wrapper: pass through ONLY the surface's MCP route; 404 the rest.
+
+    One exception, answered by the door ITSELF and never forwarded: `GET` or
+    `HEAD` on `/health` returns `200 {"status": "ok"}`. It says only that this
+    process is serving the door, with no plugin, version or surface detail, so
+    a front that can reach nothing but this port has something to probe when
+    it decides whether to fail over to a standby (Snowline#360).
 
     The match is on the exact route (`/<surface>/mcp` or with a trailing
     slash), compared against the decoded path the app itself routes on, so
@@ -102,6 +112,14 @@ class SurfaceDoor:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope.get("path") in self._allowed:
             await self.app(scope, receive, send)
+            return
+        if (
+            scope["type"] == "http"
+            and scope.get("path") == DOOR_HEALTH_PATH
+            and scope.get("method") in ("GET", "HEAD")
+        ):
+            response = JSONResponse({"status": "ok"})
+            await response(scope, receive, send)
             return
         if scope["type"] == "http":
             response = JSONResponse({"error": "not_found"}, status_code=404)

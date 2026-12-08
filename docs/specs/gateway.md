@@ -155,6 +155,11 @@ rule naming it admits the node to all of them. The surface must be mounted and
 cannot be the root surface; a bad value fails boot. A door that cannot bind is
 logged and skipped (the main listener is unaffected).
 
+The one other thing a door answers is `GET /health`, which it serves itself
+as `200 {"status": "ok"}` without touching the app. It carries no plugin,
+version or surface detail. It is there so a front confined to the door's port
+can probe whether this instance is up before choosing an upstream.
+
 ## 2b. Composed server instructions
 
 A plugin's MCP server `instructions` (its cross-tool conventions, injected into
