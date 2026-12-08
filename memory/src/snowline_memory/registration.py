@@ -31,6 +31,7 @@ from snowline_plugin_sdk import registration as sdk_registration
 from snowline_plugin_sdk.contract import (
     CONTRACT_VERSION,
     EVENT_MEMORY_FORGOTTEN,
+    EVENT_MEMORY_REMOTE_REVIEW_SET,
     EVENT_MEMORY_SET,
 )
 
@@ -70,7 +71,13 @@ def build_manifest(base_url: str | None = None) -> dict:
         "replication": {
             "contract_version": CONTRACT_VERSION,
             "ingest_path": INGEST_PATH,
-            "events": sorted((EVENT_MEMORY_SET, EVENT_MEMORY_FORGOTTEN)),
+            "events": sorted(
+                (
+                    EVENT_MEMORY_SET,
+                    EVENT_MEMORY_FORGOTTEN,
+                    EVENT_MEMORY_REMOTE_REVIEW_SET,
+                )
+            ),
         },
     }
 

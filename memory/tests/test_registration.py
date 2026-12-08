@@ -48,7 +48,7 @@ def test_register_posts_the_right_manifest():
     assert m["replication"] == {
         "contract_version": 2,
         "ingest_path": "/events/ingest",
-        "events": ["memory.forgotten", "memory.set"],
+        "events": ["memory.forgotten", "memory.remote_review_set", "memory.set"],
     }
 
 

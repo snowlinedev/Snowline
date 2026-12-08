@@ -83,6 +83,7 @@ from snowline_governance.contract import (
     EVENT_ARTIFACT_SUPERSEDED,
     EVENT_DECISION_MARKED_COMPATIBLE,
     EVENT_DECISION_RECORDED,
+    EVENT_DECISION_REMOTE_REVIEW_SET,
     EVENT_DECISION_SUPERSEDED,
     EVENT_SHADOW_BRANCH_ARCHIVED,
     EVENT_SHADOW_BRANCH_CREATED,
@@ -414,6 +415,22 @@ def _apply_marked_compatible(session, client, envelope: dict) -> None:
     # retryably — never ACK an unmarked row into existence.
     at = _dt(p.get("marked_compatible_at")) or replication_stream.parse_at(p["at"])
     concurrence.mark_compatible(session, lo, hi, at, create_if_absent=True)
+
+
+def _apply_remote_review(session, client, envelope: dict) -> None:
+    """The owner-review state of a remote-recorded decision (Snowline#341).
+    Order-independent monotone merge - see `decisions.merge_remote_review`."""
+    from snowline_governance import decisions
+
+    p = envelope["payload"]
+    decisions.merge_remote_review(
+        session,
+        _uuid(p["decision_id"]),
+        p["state"],
+        recorded_at=_dt(p.get("recorded_at")),
+        reviewed_at=_dt(p.get("reviewed_at")),
+        note=p.get("note"),
+    )
 
 
 def _apply_branch_created(session, client, envelope: dict) -> None:
@@ -824,6 +841,7 @@ _HANDLERS = {
     EVENT_DECISION_RECORDED: _apply_decision,
     EVENT_DECISION_SUPERSEDED: _apply_decision,
     EVENT_DECISION_MARKED_COMPATIBLE: _apply_marked_compatible,
+    EVENT_DECISION_REMOTE_REVIEW_SET: _apply_remote_review,
     EVENT_SHADOW_BRANCH_CREATED: _apply_branch_created,
     EVENT_SHADOW_BRANCH_ARCHIVED: _apply_branch_archived,
     EVENT_SHADOW_NOTES_SET: _apply_notes_set,

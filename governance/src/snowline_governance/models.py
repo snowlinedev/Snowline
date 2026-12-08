@@ -543,8 +543,9 @@ class RemoteDecisionReview(Base):
     (`rejected`, which also drops it from the default reads) from the tailnet
     `main` surface.
 
-    A LOCAL side table: not a column on `decisions`, not part of any
-    replication payload or the contract. `decision_id` is a plain value (no FK),
+    A side table, not a column on `decisions`. Its state replicates on its own
+    event (`decision.remote_review_set`), so the paired instance flags the same
+    decisions. `decision_id` is a plain value (no FK),
     like the other soft references into `decisions` (`DecisionConcurrence`,
     the shadow citations)."""
 

@@ -120,6 +120,11 @@ def _drive_full_write_surface(db_session) -> None:
         db_session, uuid.UUID(pa["id"]), uuid.UUID(pb["id"])
     )
     decisions.mark_decisions_compatible(db_session, pa["id"], pb["id"])
+    # Remote-write review (Snowline#341): record, confirm, and reject.
+    r1 = decisions.record_decision(db_session, scope, sid, "remote one", from_remote=True)
+    r2 = decisions.record_decision(db_session, scope, sid, "remote two", from_remote=True)
+    decisions.confirm_remote_decision(db_session, r1["id"])
+    decisions.reject_remote_decision(db_session, r2["id"], "not mine")
 
     # Shadow graph — every write verb.
     shadow.create_branch(db_session, scope, sid, "line-a", "notes v0")

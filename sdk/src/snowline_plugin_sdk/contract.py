@@ -21,6 +21,14 @@ EVENT_DECISION_SUPERSEDED: str = "decision.superseded"
 # Additive vocabulary — vendored EQUAL to the producer, both packages one commit,
 # NO CONTRACT_VERSION bump (the envelope keying fields are unchanged).
 EVENT_DECISION_MARKED_COMPATIBLE: str = "decision.marked_compatible"
+# The owner-review state of a decision recorded through the public `remote`
+# surface (Snowline#341): `unconfirmed` when recorded, then `confirmed` or
+# `rejected`. Replicated so the flag follows the decision to the paired
+# instance and a confirm/reject on either side reaches the other. Apply is an
+# order-independent monotone merge (unconfirmed < confirmed < rejected), so no
+# LWW register is needed. Additive vocabulary - both pinned EVENT_TYPES copies
+# in one commit, NO CONTRACT_VERSION bump.
+EVENT_DECISION_REMOTE_REVIEW_SET: str = "decision.remote_review_set"
 
 # Full-write-surface coverage (replication-continuity §4 / §9 item 3, #79) —
 # governance's shadow-graph, artifact (spec/plan/reference doc), and graduation
@@ -58,6 +66,12 @@ EVENT_SCOPE_UPDATED: str = "scope.updated"
 # so this registry stays the whole platform's vocabulary — not just governance's.
 EVENT_MEMORY_SET: str = "memory.set"
 EVENT_MEMORY_FORGOTTEN: str = "memory.forgotten"
+# The owner-review state of a memory saved through the public `remote` surface
+# (Snowline#341): `unconfirmed` when saved, `confirmed` once the owner confirms
+# (a reject is an ordinary `memory.forgotten`). A per-name last-writer-wins
+# register on its own clock, so a confirm beats the save it reviews and a
+# later remote save under the same name re-opens the review.
+EVENT_MEMORY_REMOTE_REVIEW_SET: str = "memory.remote_review_set"
 # The platform's milestone-registry REPLICATION vocabulary (milestones.md §9,
 # issue #145): the platform's second identity primitive dogfoods the same
 # replication-class contract scopes do, on the platform's own stream. Each event
@@ -82,6 +96,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         EVENT_DECISION_RECORDED,
         EVENT_DECISION_SUPERSEDED,
         EVENT_DECISION_MARKED_COMPATIBLE,
+        EVENT_DECISION_REMOTE_REVIEW_SET,
         EVENT_SHADOW_BRANCH_CREATED,
         EVENT_SHADOW_BRANCH_ARCHIVED,
         EVENT_SHADOW_NOTES_SET,
@@ -100,6 +115,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         EVENT_SCOPE_UPDATED,
         EVENT_MEMORY_SET,
         EVENT_MEMORY_FORGOTTEN,
+        EVENT_MEMORY_REMOTE_REVIEW_SET,
         EVENT_MILESTONE_CREATED,
         EVENT_MILESTONE_UPDATED,
         EVENT_MILESTONE_TRANSITIONED,

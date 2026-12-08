@@ -1195,3 +1195,127 @@ def test_artifact_superseded_missing_replacement_is_retryable(
     with pytest.raises(ValueError, match="replacement artifact"):
         apply_fn(db_session, _envelope(EVENT_ARTIFACT_SUPERSEDED, p))
     assert db_session.get(Artifact, uuid.UUID(a["id"])).superseded_by_id is None
+
+
+# --- remote-write review state (decision.remote_review_set) -------------------
+
+
+def _review_payload(decision_id, state, *, reviewed_at=None, note=None, recorded_at=None):
+    return _payload(
+        decision_id=str(decision_id),
+        state=state,
+        recorded_at=(recorded_at or utcnow()).isoformat(),
+        reviewed_at=reviewed_at.isoformat() if reviewed_at else None,
+        note=note,
+    )
+
+
+def _review_state(db_session, decision_id):
+    from snowline_governance.models import RemoteDecisionReview
+
+    db_session.expire_all()
+    row = db_session.get(RemoteDecisionReview, decision_id)
+    return None if row is None else (row.state, row.note)
+
+
+def test_remote_review_emits_on_record_confirm_and_reject(db_session):
+    """Every review write rides the stream: unconfirmed at record time (after
+    the decision's own event), then the owner's verdict."""
+    _pair_outbound(db_session)
+    scope, sid = "acme/widget", _sid("acme/widget")
+    a = decisions.record_decision(db_session, scope, sid, "remote a", from_remote=True)
+    b = decisions.record_decision(db_session, scope, sid, "remote b", from_remote=True)
+    decisions.confirm_remote_decision(db_session, a["id"])
+    decisions.reject_remote_decision(db_session, b["id"], "no")
+    # A second confirm is an idempotent report and emits nothing.
+    decisions.confirm_remote_decision(db_session, a["id"])
+
+    rows = db_session.scalars(
+        select(ReplicationOutboxRow).order_by(ReplicationOutboxRow.seq)
+    ).all()
+    seen = [
+        (r.event_type, r.payload["payload"].get("state")) for r in rows
+    ]
+    assert seen == [
+        ("decision.recorded", None),
+        ("decision.remote_review_set", "unconfirmed"),
+        ("decision.recorded", None),
+        ("decision.remote_review_set", "unconfirmed"),
+        ("decision.remote_review_set", "confirmed"),
+        ("decision.remote_review_set", "rejected"),
+    ]
+    assert rows[-1].payload["payload"]["note"] == "no"
+
+
+def test_remote_review_apply_flags_the_replicated_decision(db_session, apply_fn):
+    """The failover case: a decision recorded through the OTHER instance's
+    public door arrives flagged here, and reads carry the caution."""
+    d = _decision_payload(decision="from the other door")
+    apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
+    apply_fn(
+        db_session,
+        _envelope(
+            "decision.remote_review_set", _review_payload(d["id"], "unconfirmed"), seq=2
+        ),
+    )
+    pending = decisions.list_unconfirmed_remote_decisions(db_session)
+    assert [p["id"] for p in pending["decisions"]] == [d["id"]]
+    got = decisions.get_decision(db_session, d["id"])
+    assert got["unconfirmed_remote"] is True and got["caution"]
+
+
+def test_remote_review_apply_is_a_monotone_order_independent_merge(db_session, apply_fn):
+    did = uuid.uuid4()
+    t = utcnow()
+
+    def send(state, seq, **kw):
+        apply_fn(
+            db_session,
+            _envelope(
+                "decision.remote_review_set", _review_payload(did, state, **kw), seq=seq
+            ),
+        )
+
+    # The verdict can arrive before the unconfirmed marker; the late marker
+    # must not reopen it.
+    send("confirmed", 1, reviewed_at=t)
+    send("unconfirmed", 2)
+    assert _review_state(db_session, did) == ("confirmed", None)
+    # Re-delivery is a no-op.
+    send("confirmed", 3, reviewed_at=t)
+    assert _review_state(db_session, did) == ("confirmed", None)
+    # Confirmed on one side, rejected on the other: rejected wins everywhere.
+    send("rejected", 4, reviewed_at=t + timedelta(seconds=5), note="no")
+    assert _review_state(db_session, did) == ("rejected", "no")
+    send("confirmed", 5, reviewed_at=t + timedelta(seconds=9))
+    assert _review_state(db_session, did) == ("rejected", "no")
+    # Two rejections: the earliest one's note stands.
+    send("rejected", 6, reviewed_at=t + timedelta(seconds=1), note="first")
+    assert _review_state(db_session, did) == ("rejected", "first")
+
+
+def test_remote_review_apply_rejects_unknown_state(db_session, apply_fn):
+    with pytest.raises(ValueError):
+        apply_fn(
+            db_session,
+            _envelope(
+                "decision.remote_review_set", _review_payload(uuid.uuid4(), "maybe")
+            ),
+        )
+
+
+def test_rejection_arriving_by_replication_hides_the_decision(db_session, apply_fn):
+    d = _decision_payload(decision="rejected elsewhere")
+    apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
+    apply_fn(
+        db_session,
+        _envelope(
+            "decision.remote_review_set",
+            _review_payload(d["id"], "rejected", reviewed_at=utcnow(), note="spam"),
+            seq=2,
+        ),
+    )
+    listed = decisions.list_decisions(
+        db_session, scope_id=_sid("acme/widget"), scope_slug="acme/widget"
+    )
+    assert d["id"] not in [x["id"] for x in listed["decisions"]]

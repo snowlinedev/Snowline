@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import time
+
 import anyio
 import pytest
 from snowline_plugin_sdk.contract import EVENT_MEMORY_SET
@@ -101,7 +103,7 @@ def test_list_unconfirmed_newest_first_and_live_only(db_session):
     _remote_save(content="second", name="remote-two")
     _remote_save(content="third", name="remote-three")
     memory.remember(db_session, content="trusted", name="local-note")
-    # A replicated tombstone leaves a stale row; the list hides it.
+    # A replicated tombstone removes it from the list.
     memory.apply_event(
         db_session,
         {
@@ -173,7 +175,8 @@ def test_confirm_of_a_forgotten_memory_raises(db_session):
             },
         },
     )
-    with pytest.raises(memory.RemoteReviewError, match="no longer exists"):
+    # The winning tombstone dropped the review, so there is nothing to confirm.
+    with pytest.raises(memory.RemoteReviewError, match="no remote review"):
         memory.confirm_remote_memory(db_session, "remote-note")
 
 
@@ -186,21 +189,22 @@ def test_main_forget_clears_the_review_row(db_session):
 def test_remote_resave_of_a_forgotten_name_resets_a_stale_row(db_session):
     _remote_save(content="planted", name="remote-note")
     memory.confirm_remote_memory(db_session, "remote-note")
-    # A replicated tombstone does not touch the local review row...
+    # A winning replicated tombstone drops the review row...
     memory.apply_event(
         db_session,
         {
             "event_type": "memory.forgotten",
             "payload": {
                 "name": "remote-note",
-                "event_at": (memory._utcnow() + timedelta(seconds=1)).isoformat(),
+                "event_at": (memory._utcnow() + timedelta(milliseconds=1)).isoformat(),
                 "source_id": "peer.memory",
             },
         },
     )
-    assert _review(db_session, "remote-note").state == "confirmed"
-    # ...so a later remote save of the same name must reset it to unconfirmed.
+    assert _review(db_session, "remote-note") is None
+    # ...and a later remote save of the same name starts unconfirmed again.
     db_session.commit()
+    time.sleep(0.01)  # the new save must be newer than the tombstone
     _remote_save(content="planted again", name="remote-note")
     review = _review(db_session, "remote-note")
     assert review.state == "unconfirmed" and review.reviewed_at is None

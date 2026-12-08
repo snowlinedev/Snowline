@@ -30,7 +30,11 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from snowline_plugin_sdk.contract import EVENT_MEMORY_FORGOTTEN, EVENT_MEMORY_SET
+from snowline_plugin_sdk.contract import (
+    EVENT_MEMORY_FORGOTTEN,
+    EVENT_MEMORY_REMOTE_REVIEW_SET,
+    EVENT_MEMORY_SET,
+)
 from snowline_plugin_sdk.replication import emit, ingest
 from snowline_plugin_sdk.replication.models import ReplicationOutboxRow
 
@@ -75,6 +79,30 @@ class Instance:
                 out = memory.forget(s, name)
                 s.commit()
         return out
+
+    def review(self, verb: str, name: str, at: datetime) -> dict:
+        fn = {
+            "confirm": memory.confirm_remote_memory,
+            "reject": memory.reject_remote_memory,
+        }[verb]
+        with _authoring(self.source_id, at):
+            with self.sessions() as s:
+                out = fn(s, name)
+                s.commit()
+        return out
+
+    def review_state(self, name: str):
+        """The stored review state for `name`, or None when there is no row."""
+        from snowline_memory.models import RemoteMemoryReview
+
+        with self.sessions() as s:
+            row = s.get(RemoteMemoryReview, name)
+            return None if row is None else row.state
+
+    def pending(self) -> list[str]:
+        with self.sessions() as s:
+            out = memory.list_unconfirmed_remote_memories(s)
+        return [m["name"] for m in out["memories"]]
 
     def register(self, name: str):
         """The stored register for `name`: (content, forgotten, last_source_id) or
@@ -132,7 +160,11 @@ def _pair(a: Instance, b: Instance) -> None:
                     s,
                     f"http://{receiver.source_id}/events/ingest",
                     reg["secret"],
-                    [EVENT_MEMORY_SET, EVENT_MEMORY_FORGOTTEN],
+                    [
+                        EVENT_MEMORY_SET,
+                        EVENT_MEMORY_FORGOTTEN,
+                        EVENT_MEMORY_REMOTE_REVIEW_SET,
+                    ],
                     epoch=epoch,
                     peer_source_id=receiver.source_id,
                 )
@@ -512,6 +544,121 @@ def test_memory_app_serves_the_backfill_open_verb(db_session):
     assert resp.json()["enumerated"] == {EVENT_MEMORY_SET: 1}
 
 
+# --- the remote-write review register (memory.remote_review_set) -------------
+
+
+def _sync(a: Instance, b: Instance) -> None:
+    _deliver(a, b)
+    _deliver(b, a)
+
+
+def test_remote_save_on_one_instance_is_flagged_on_the_other(hub_spoke):
+    """The failover case: a memory saved through the SPOKE's public door
+    arrives on the hub still unconfirmed."""
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
+    spoke.remember("trusted", "local", _t(2))
+    _sync(spoke, hub)
+    assert hub.review_state("from-the-door") == "unconfirmed"
+    assert hub.pending() == ["from-the-door"]
+    assert hub.review_state("trusted") is None
+
+
+def test_confirm_on_one_instance_clears_the_flag_on_the_other(hub_spoke):
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
+    _sync(spoke, hub)
+    hub.review("confirm", "from-the-door", _t(5))
+    _sync(hub, spoke)
+    assert spoke.review_state("from-the-door") == "confirmed"
+    assert spoke.pending() == [] and hub.pending() == []
+    # Re-delivery of the older unconfirmed state cannot reopen it.
+    with spoke.sessions() as s:
+        memory.apply_event(
+            s,
+            {
+                "event_type": EVENT_MEMORY_REMOTE_REVIEW_SET,
+                "payload": {
+                    "name": "from-the-door",
+                    "state": "unconfirmed",
+                    "event_at": _t(1).isoformat(),
+                    "source_id": spoke.source_id,
+                },
+            },
+        )
+        s.commit()
+    assert spoke.review_state("from-the-door") == "confirmed"
+
+
+def test_reject_on_one_instance_forgets_and_drops_the_review_on_the_other(hub_spoke):
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
+    _sync(spoke, hub)
+    hub.review("reject", "from-the-door", _t(5))
+    _sync(hub, spoke)
+    assert spoke.register("from-the-door")[1] is True  # tombstoned
+    assert spoke.review_state("from-the-door") is None
+    assert hub.review_state("from-the-door") is None
+
+
+def test_a_later_remote_save_reopens_a_confirmed_review_everywhere(hub_spoke):
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    spoke.remember("note", "v1", _t(1), from_remote=True)
+    _sync(spoke, hub)
+    hub.review("confirm", "note", _t(2))
+    hub.forget("note", _t(3))
+    _sync(hub, spoke)
+    spoke.remember("note", "v2", _t(4), from_remote=True)
+    _sync(spoke, hub)
+    assert hub.review_state("note") == "unconfirmed"
+    assert spoke.review_state("note") == "unconfirmed"
+    assert hub.pending() == ["note"]
+
+
+def test_review_older_than_the_tombstone_is_ignored(hub_spoke):
+    """A review that reaches an instance after the memory it reviewed was
+    forgotten must not leave a row behind."""
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    hub.remember("note", "v1", _t(1))
+    hub.forget("note", _t(5))
+    with hub.sessions() as s:
+        memory.apply_event(
+            s,
+            {
+                "event_type": EVENT_MEMORY_REMOTE_REVIEW_SET,
+                "payload": {
+                    "name": "note",
+                    "state": "unconfirmed",
+                    "event_at": _t(2).isoformat(),
+                    "source_id": spoke.source_id,
+                },
+            },
+        )
+        s.commit()
+    assert hub.review_state("note") is None
+
+
+def test_backfill_enumerates_live_review_states(hub_spoke):
+    hub, _spoke = hub_spoke
+    hub.remember("pending", "p", _t(1), from_remote=True)
+    hub.remember("done", "d", _t(2), from_remote=True)
+    hub.review("confirm", "done", _t(3))
+    hub.remember("gone", "g", _t(4), from_remote=True)
+    hub.forget("gone", _t(5))
+    with hub.sessions() as s:
+        reviews = {
+            p["name"]: p["state"]
+            for t, p in memory.enumerate_backfill(s)
+            if t == EVENT_MEMORY_REMOTE_REVIEW_SET
+        }
+    assert reviews == {"pending": "unconfirmed", "done": "confirmed"}
+
+
 # --- N-1 skew guard (decision 54447516, #216) ---------------------------------
 
 
@@ -525,6 +672,8 @@ def test_emitted_payload_keys_match_declared(hub_spoke):
     hub.remember("k1", "body", _t(1), description="d", kind="note")
     hub.remember("k1", "body 2", _t(2))
     hub.forget("k1", _t(3))
+    hub.remember("k2", "remote body", _t(4), from_remote=True)
+    hub.review("confirm", "k2", _t(5))
     driven: dict[str, list[dict]] = {}
     for row in hub.outbox():
         driven.setdefault(row.event_type, []).append(row.payload["payload"])

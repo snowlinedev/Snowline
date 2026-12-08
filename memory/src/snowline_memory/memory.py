@@ -39,7 +39,11 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from snowline_plugin_sdk.contract import EVENT_MEMORY_FORGOTTEN, EVENT_MEMORY_SET
+from snowline_plugin_sdk.contract import (
+    EVENT_MEMORY_FORGOTTEN,
+    EVENT_MEMORY_REMOTE_REVIEW_SET,
+    EVENT_MEMORY_SET,
+)
 from snowline_plugin_sdk.replication import emit_event, live_source_id
 from snowline_plugin_sdk.replication.skew import KeyInventory
 from sqlalchemy import delete, func, or_, select
@@ -62,6 +66,9 @@ PAYLOAD_KEYS: dict[str, frozenset[str]] = {
          "event_at", "source_id"}
     ),
     EVENT_MEMORY_FORGOTTEN: frozenset({"id", "name", "event_at", "source_id"}),
+    EVENT_MEMORY_REMOTE_REVIEW_SET: frozenset(
+        {"name", "state", "event_at", "source_id"}
+    ),
 }
 WIDENED_KEYS: dict[str, frozenset[str]] = {t: frozenset() for t in PAYLOAD_KEYS}
 KEY_INVENTORY = KeyInventory(PAYLOAD_KEYS, WIDENED_KEYS)
@@ -430,6 +437,12 @@ def _apply_forget(
     existing.last_source_id = source_id
     existing.updated_at = func.now()
     session.flush()
+    # A forgotten memory has nothing left to review: drop a review that is not
+    # newer than the tombstone (this is how a reject on the peer lands here).
+    review = session.get(RemoteMemoryReview, name)
+    if review is not None and _review_clock(review)[0] <= event_at:
+        session.delete(review)
+        session.flush()
     return was_live
 
 
@@ -450,8 +463,8 @@ def remember(
     """Save durable working context, UPSERTING by `name`.
 
     `from_remote=True` (the public `remote` surface) marks the memory
-    UNCONFIRMED in the local review table, in this same transaction; reads
-    flag it until the owner confirms or rejects it. A later main-surface
+    UNCONFIRMED in the review table, in this same transaction (and replicates
+    that state); reads flag it until the owner confirms or rejects it. A later main-surface
     upsert does NOT confirm it — only `confirm_remote_memory` does.
 
     `create_only=True` (the public `remote` surface) refuses a name that
@@ -545,22 +558,88 @@ def remember(
     return row
 
 
+# --- the review register (replicated, Snowline#341 follow-up) ----------------
+# The review of the memory named X is a small last-writer-wins register of its
+# own, replicated as `memory.remote_review_set`. Its clock is the time of the
+# last review write: `recorded_at` while unconfirmed, `reviewed_at` once
+# confirmed. A write wins iff `(at, rank)` is strictly greater than the stored
+# pair (confirmed outranks unconfirmed at the same instant), computed the same
+# way on both instances. So a confirm beats the save it reviews, and a LATER
+# remote save under the same name re-opens the review. A reject is not a
+# review state at all: it is an ordinary `memory.forgotten`, and a winning
+# tombstone drops the review row on every instance.
+_REVIEW_RANK = {REVIEW_UNCONFIRMED: 0, REVIEW_CONFIRMED: 1}
+
+
+def _review_clock(review: RemoteMemoryReview) -> tuple[datetime, int]:
+    at = review.reviewed_at or review.recorded_at or datetime.min
+    return at, _REVIEW_RANK.get(review.state, 0)
+
+
+def _local_review_at(session: Session, name: str) -> datetime:
+    """The clock for a LOCAL review write: now, forced strictly past the stored
+    review clock (the writer saw the state it is replacing, so it must win
+    even across a small clock skew)."""
+    at = _utcnow()
+    review = session.get(RemoteMemoryReview, name)
+    if review is not None:
+        stored, _rank = _review_clock(review)
+        if stored >= at:
+            at = stored + timedelta(microseconds=1)
+    return at
+
+
+def _apply_review(session: Session, *, name: str, state: str, at: datetime) -> bool:
+    """LWW-apply a review state to the register named `name` — the shared core
+    of the local review verbs and a replicated `memory.remote_review_set`.
+    Returns whether it won. A review older than the name's tombstone is stale
+    (it reviewed a memory that has since been forgotten) and is ignored."""
+    if state not in _REVIEW_RANK:
+        raise ValueError(f"unknown remote review state {state!r}")
+    m = session.scalar(select(Memory).where(Memory.name == name))
+    if m is not None and m.forgotten and m.last_event_at >= at:
+        return False
+    review = session.get(RemoteMemoryReview, name)
+    if review is None:
+        review = RemoteMemoryReview(name=name, state=state, recorded_at=at)
+        if state == REVIEW_CONFIRMED:
+            review.reviewed_at = at
+        session.add(review)
+        session.flush()
+        return True
+    if (at, _REVIEW_RANK[state]) <= _review_clock(review):
+        return False
+    review.state = state
+    if state == REVIEW_UNCONFIRMED:
+        review.recorded_at = at
+        review.reviewed_at = None
+    else:
+        review.reviewed_at = at
+    session.flush()
+    return True
+
+
+def _write_review(session: Session, name: str, state: str) -> datetime:
+    """A LOCAL review write: apply it and emit it on the stream."""
+    at = _local_review_at(session, name)
+    _apply_review(session, name=name, state=state, at=at)
+    emit_event(
+        session,
+        EVENT_MEMORY_REMOTE_REVIEW_SET,
+        {
+            "name": name,
+            "state": state,
+            "event_at": at.isoformat(),
+            "source_id": config.source_id(),
+        },
+    )
+    return at
+
+
 def _mark_unconfirmed(session: Session, name: str) -> None:
-    """Upsert the review row for `name` to UNCONFIRMED (a stale row from an
-    earlier, since-forgotten memory of the same name is reset)."""
-    stmt = pg_insert(RemoteMemoryReview).values(
-        name=name, state=REVIEW_UNCONFIRMED, recorded_at=_utcnow(), reviewed_at=None
-    )
-    session.execute(
-        stmt.on_conflict_do_update(
-            index_elements=[RemoteMemoryReview.name],
-            set_={
-                "state": stmt.excluded.state,
-                "recorded_at": stmt.excluded.recorded_at,
-                "reviewed_at": None,
-            },
-        )
-    )
+    """Set the review of `name` to UNCONFIRMED (a stale row from an earlier,
+    since-forgotten memory of the same name is reset) and replicate it."""
+    _write_review(session, name, REVIEW_UNCONFIRMED)
 
 
 def _relax_terms(query: str) -> list[str] | None:
@@ -1016,9 +1095,8 @@ def confirm_remote_memory(session: Session, name: str) -> dict:
     )
     if live is None:
         raise RemoteReviewError(f"memory {key!r} no longer exists — nothing to confirm")
-    review.state = REVIEW_CONFIRMED
-    review.reviewed_at = _utcnow()
-    session.flush()
+    _write_review(session, key, REVIEW_CONFIRMED)
+    session.refresh(review)
     return {
         "name": key,
         "state": review.state,
@@ -1053,6 +1131,8 @@ def apply_event(session: Session, envelope: dict) -> None:
     (§6): a `memory.set` LWW-upserts the register, a `memory.forgotten`
     LWW-tombstones it — both computed by the SAME `_wins` rule the local verbs
     use, so the two instances reach the same state regardless of delivery order.
+    A `memory.remote_review_set` LWW-applies the owner-review state of a memory
+    saved through the public remote surface (`_apply_review`).
 
     Runs UNDER the SDK's origin suppression, and this seam never calls
     `emit_event` itself, so an applied write can never re-emit (§3.2 hard rule).
@@ -1085,6 +1165,8 @@ def apply_event(session: Session, envelope: dict) -> None:
         )
     elif event_type == EVENT_MEMORY_FORGOTTEN:
         _apply_forget(session, name=name, event_at=event_at, source_id=src)
+    elif event_type == EVENT_MEMORY_REMOTE_REVIEW_SET:
+        _apply_review(session, name=name, state=payload["state"], at=event_at)
     else:
         raise ValueError(f"unknown memory event type {event_type!r}")
 
@@ -1134,3 +1216,23 @@ def enumerate_backfill(session: Session):
                     "source_id": m.last_source_id,
                 },
             )
+    # The review register (Snowline#341): the current review state of each
+    # LIVE remote-saved memory, on its own clock, so a freshly paired peer
+    # flags what this side flags. Walked after the memories it reviews.
+    reviews = session.execute(
+        select(RemoteMemoryReview)
+        .join(Memory, Memory.name == RemoteMemoryReview.name)
+        .where(Memory.forgotten.is_(False))
+        .order_by(RemoteMemoryReview.recorded_at, RemoteMemoryReview.name)
+    ).scalars()
+    for review in reviews:
+        at, _rank = _review_clock(review)
+        yield (
+            EVENT_MEMORY_REMOTE_REVIEW_SET,
+            {
+                "name": review.name,
+                "state": review.state,
+                "event_at": at.isoformat(),
+                "source_id": config.source_id(),
+            },
+        )
