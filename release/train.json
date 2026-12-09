@@ -1,39 +1,39 @@
 {
-  "version": "v0.5.15",
+  "version": "v0.5.16",
   "components": {
     "platform": {
       "repo": "snowlinedev/Snowline",
-      "tag": "v0.5.15",
-      "sha": "1ae23ffedd0bc150ef192d338c3479c7b1571c48",
-      "wheel": "snowline_platform-0.5.15-py3-none-any.whl",
+      "tag": "v0.5.16",
+      "sha": "60e336f08fbc2c14c69ef188b7b8b6db798b07cf",
+      "wheel": "snowline_platform-0.5.16-py3-none-any.whl",
       "kind": "service"
     },
     "governance": {
       "repo": "snowlinedev/Snowline",
-      "tag": "v0.5.15",
-      "sha": "1ae23ffedd0bc150ef192d338c3479c7b1571c48",
-      "wheel": "snowline_governance-0.5.15-py3-none-any.whl",
+      "tag": "v0.5.16",
+      "sha": "60e336f08fbc2c14c69ef188b7b8b6db798b07cf",
+      "wheel": "snowline_governance-0.5.16-py3-none-any.whl",
       "kind": "service"
     },
     "memory": {
       "repo": "snowlinedev/Snowline",
-      "tag": "v0.5.15",
-      "sha": "1ae23ffedd0bc150ef192d338c3479c7b1571c48",
-      "wheel": "snowline_memory-0.5.15-py3-none-any.whl",
+      "tag": "v0.5.16",
+      "sha": "60e336f08fbc2c14c69ef188b7b8b6db798b07cf",
+      "wheel": "snowline_memory-0.5.16-py3-none-any.whl",
       "kind": "service"
     },
     "sdk": {
       "repo": "snowlinedev/Snowline",
-      "tag": "v0.5.15",
-      "sha": "1ae23ffedd0bc150ef192d338c3479c7b1571c48",
-      "wheel": "snowline_plugin_sdk-0.5.15-py3-none-any.whl",
+      "tag": "v0.5.16",
+      "sha": "60e336f08fbc2c14c69ef188b7b8b6db798b07cf",
+      "wheel": "snowline_plugin_sdk-0.5.16-py3-none-any.whl",
       "kind": "library"
     },
     "pm": {
       "repo": "snowlinedev/snowline-pm",
-      "tag": "v0.5.15",
-      "sha": "656897f74c2bbfd50402fec368de842e0247aae6",
-      "wheel": "snowline_pm-0.5.15-py3-none-any.whl",
+      "tag": "v0.5.16",
+      "sha": "659288246a93848f2786e9690cd9e7d9c3f49a74",
+      "wheel": "snowline_pm-0.5.16-py3-none-any.whl",
       "kind": "service"
     }
   },
