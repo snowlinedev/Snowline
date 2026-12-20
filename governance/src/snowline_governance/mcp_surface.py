@@ -511,8 +511,9 @@ def _register_read_tools(
         when no single section matches even with its heading path; fall back to `get_artifact_outline`. `meta` filters by section
         metadata, e.g. `{"status": "canon"}` or `{"pov": ["Mara", "Jun"]}`: an
         artifact is then a hit only if a matching section passes the filter
-        (a section with no value for a key never passes). Decision hits ignore
-        `meta`. Raises on a blank query, unknown scope or malformed `meta`.
+        (a section with no value for a key never passes), its `snippet` is that
+        section's, and its `title` is null unless the artifact's first heading
+        passes too. Decision hits ignore `meta`. Raises on a blank query, unknown scope or malformed `meta`.
         Read-only."""
         return await anyio.to_thread.run_sync(
             _governance_corpus_search_sync, query, scope, limit, meta

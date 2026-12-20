@@ -33,14 +33,19 @@ parent and a child heading still lands. `matched_on` is `text` when the
 section's own text matches by itself, else `heading_path`. `section` is null
 when no single section matches.
 `meta` (the section metadata filter, spec §4.1) keeps an artifact hit only
-when a matching section passes it; decision hits ignore it.
+when a matching section passes it; decision hits ignore it. Under a filter
+nothing from a non-passing section is served: the hit's `snippet` is the
+passing section's, `title` is null unless the body's first heading passes, and
+headings of non-passing ancestors are not searchable. A section `id` is still
+its full address and so spells its ancestors' heading slugs, exactly as the
+filtered outline does.
 """
 
 from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import bindparam, func, or_, select, text as sql_text, true
+from sqlalchemy import bindparam, func, null, or_, select, text as sql_text, true
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.types import Integer, Text
 from sqlalchemy.orm import Session
@@ -55,6 +60,10 @@ from snowline_governance.models import (
 
 SEARCH_DEFAULT_LIMIT = 20
 SEARCH_MAX_LIMIT = 100
+# With a `meta` filter every artifact-level match has to be read and parsed to
+# decide whether it is a hit. This bounds that read (best-ranked first); past
+# it the result says `meta_scan_truncated` and `results_total` is a floor.
+SEARCH_META_SCAN_MAX = 500
 _TS_CONFIG = "english"
 _KIND_ORDER = ("artifact", "decision")
 
@@ -153,19 +162,32 @@ def _best_sections(
     query: str,
     bodies: list[str | None],
     flt: dict[str, frozenset[str]] | None,
-) -> list[tuple[dict | None, int]]:
-    """For each body, `(best matching section, number of matching sections)`.
-    Only sections that pass `flt` are candidates (fail-closed, §4.1), so with a
-    filter the count is of matching sections the caller may see."""
+) -> list[tuple[dict | None, int, bool]]:
+    """For each body, `(best matching section, number of matching sections,
+    title_visible)`. Only sections that pass `flt` are candidates (fail-closed,
+    §4.1), so with a filter the count is of matching sections the caller may
+    see, and a section's heading path holds only the headings of ancestors
+    that pass too (a hidden heading must not be searchable through a visible
+    child). `title_visible` says whether the section the artifact's title
+    comes from (its first heading) passes the filter."""
     arts: list[int] = []
     secs: list[int] = []
     texts: list[str] = []
     paths: list[str] = []
+    title_ok: list[bool] = []
     parsed: list[list[sections.Section]] = []
     for a, body in enumerate(bodies):
         rows = sections.parse(body)
         parsed.append(rows)
         by_id = {sec.id: sec for sec in rows}
+        first = next((sec for sec in rows if sec.heading), None)
+        title_ok.append(
+            flt is None
+            or (
+                first is not None
+                and sections.matches_meta(first.meta, flt, first.meta_invalid)
+            )
+        )
         for sec in rows:
             if not sec.text.strip():
                 continue
@@ -177,11 +199,15 @@ def _best_sections(
             above: list[str] = [sec.heading] if sec.heading else []
             parent = by_id.get(sec.parent_id) if sec.parent_id else None
             while parent is not None:
-                if parent.heading:
+                if parent.heading and sections.matches_meta(
+                    parent.meta, flt, parent.meta_invalid
+                ):
                     above.append(parent.heading)
                 parent = by_id.get(parent.parent_id) if parent.parent_id else None
             paths.append(" ".join(reversed(above)))
-    out: list[tuple[dict | None, int]] = [(None, 0)] * len(bodies)
+    out: list[tuple[dict | None, int, bool]] = [
+        (None, 0, ok) for ok in title_ok
+    ]
     if not texts:
         return out
     by_index = [{sec.index: sec for sec in rows} for rows in parsed]
@@ -204,6 +230,7 @@ def _best_sections(
                 "matched_on": "text" if own else "heading_path",
             },
             int(matched),
+            title_ok[a],
         )
     return out
 
@@ -240,28 +267,40 @@ def corpus_search(
     match = vec.op("@@")(tsq)
     rank = func.ts_rank(vec, tsq)
     snippet = func.ts_headline(_TS_CONFIG, text, tsq)
+    # With a filter the whole-artifact headline is never served (it can quote
+    # a section that does not pass), so it is not computed.
     stmt = select(
-        Artifact.id, ArtifactVersion.title, snippet, rank,
+        Artifact.id, ArtifactVersion.title,
+        snippet if flt is None else null(), rank,
         ArtifactVersion.body_snapshot,
     ).select_from(ArtifactVersion)
     for join in joins:
         stmt = stmt.join(*join)
     stmt = stmt.where(match, *filters).order_by(rank.desc(), Artifact.id.asc())
-    if flt is None:
-        stmt = stmt.limit(lim)  # top-lim per kind ⊇ the merged top-lim
+    # top-lim per kind ⊇ the merged top-lim; a filter reads further (bounded).
+    stmt = stmt.limit(lim if flt is None else SEARCH_META_SCAN_MAX + 1)
     found = session.execute(stmt).all()
-    section_of: dict[uuid.UUID, tuple[dict | None, int]] = {}
+    section_of: dict[uuid.UUID, tuple[dict | None, int, bool]] = {}
     bodies = {rid: body for rid, _t, _s, _r, body in found}
     art_total: int | None = None
+    scan_truncated = False
     if flt is not None:
         # A `meta` filter decides which artifacts are hits at all, so every
         # artifact-level match is checked, not just one page of them.
+        scan_truncated = len(found) > SEARCH_META_SCAN_MAX
+        found = found[:SEARCH_META_SCAN_MAX]
         best = _best_sections(session, query, [r[4] for r in found], flt)
         kept = []
-        for row, (sec, matched) in zip(found, best):
-            if sec is not None:
-                section_of[row[0]] = (sec, matched)
-                kept.append(row)
+        for row, (sec, matched, title_visible) in zip(found, best):
+            if sec is None:
+                continue
+            section_of[row[0]] = (sec, matched, title_visible)
+            # Nothing from a section that does not pass may be served: the
+            # snippet is the passing section's, and the title (the body's
+            # first heading) is withheld when that heading does not pass.
+            kept.append(
+                (row[0], row[1] if title_visible else None, sec["snippet"], row[3], row[4])
+            )
         art_total = len(kept)
         found = kept[:lim]
     art_rows = [(rid, t, sn, rk) for rid, t, sn, rk, _body in found]
@@ -351,7 +390,7 @@ def corpus_search(
         for r, found_section in zip(hits, best):
             section_of[uuid.UUID(r["id"])] = found_section
     for r in hits:
-        sec, matched = section_of.get(uuid.UUID(r["id"]), (None, 0))
+        sec, matched, _title = section_of.get(uuid.UUID(r["id"]), (None, 0, True))
         r["section"] = sec
         r["sections_matched"] = matched
     out = {
@@ -363,4 +402,6 @@ def corpus_search(
     }
     if flt is not None:
         out["meta"] = {k: sorted(v) for k, v in flt.items()}
+        if scan_truncated:
+            out["meta_scan_truncated"] = True
     return out

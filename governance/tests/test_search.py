@@ -308,3 +308,87 @@ def test_section_named_by_its_headings_outranks_a_passing_mention(db_session):
     (hit,) = search.corpus_search(db_session, "Vaelor voice")["results"]
     assert hit["section"]["id"] == "cast/vaelor/voice"
     assert hit["section"]["matched_on"] == "heading_path"
+
+
+# --- nothing from a non-passing section is served under a filter --------------
+
+_MIXED = (
+    "# Zebra dossier codename nightjar\n\n<!-- snowline: status=draft -->\n\n"
+    "The zebra vault password is swordfish.\n\n"
+    "## Public\n\n<!-- snowline: status=canon -->\n\n"
+    + "Filler sentence about nothing. " * 40
+    + "A zebra lives in the zoo.\n"
+)
+
+
+def test_filtered_hit_serves_no_text_from_non_passing_sections(db_session):
+    art = artifacts.register_artifact(db_session, body=_MIXED)
+    plain = search.corpus_search(db_session, "zebra")["results"][0]
+    assert plain["title"].startswith("Zebra dossier")  # unfiltered: unchanged
+    (hit,) = search.corpus_search(db_session, "zebra", meta={"status": "canon"})["results"]
+    assert hit["id"] == art["id"] and hit["section"]["id"].endswith("/public")
+    served = " ".join(str(v) for v in (hit["snippet"], hit["title"], hit["section"]["snippet"]))
+    for hidden in ("nightjar", "swordfish", "vault", "dossier"):
+        assert hidden not in served
+    assert hit["title"] is None  # the first heading is a draft section
+    assert hit["snippet"] == hit["section"]["snippet"] and "zoo" in hit["snippet"]
+
+
+def test_title_is_served_when_its_section_passes(db_session):
+    body = "# Open book\n\n<!-- snowline: status=canon -->\n\nA quokka.\n"
+    artifacts.register_artifact(db_session, body=body)
+    (hit,) = search.corpus_search(db_session, "quokka", meta={"status": "canon"})["results"]
+    assert hit["title"] == "Open book"
+
+
+def test_hidden_ancestor_heading_is_not_searchable_through_a_visible_child(db_session):
+    body = (
+        "# Roster\n\n<!-- snowline: status=draft -->\n\nhidden\n\n"
+        "## Traitor is Maelis\n\nhidden too\n\n"
+        "### Notes\n\n<!-- snowline: status=canon -->\n\nPublic quokka notes.\n"
+    )
+    artifacts.register_artifact(db_session, body=body)
+    canon = {"status": "canon"}
+    assert search.corpus_search(db_session, "quokka", meta=canon)["results"]
+    assert search.corpus_search(db_session, "quokka maelis", meta=canon)["results"] == []
+    # Without a filter the heading path does count.
+    hit = search.corpus_search(db_session, "quokka maelis")["results"][0]
+    assert hit["section"]["matched_on"] == "heading_path"
+
+
+def test_filter_edge_bodies_fail_closed(db_session):
+    canon = {"status": "canon"}
+    for body in (
+        "quokka with no headings at all\n",
+        "quokka preamble\n\n# Later\n\n<!-- snowline: status=canon -->\n\nnothing\n",
+        "# Parent\n\n<!-- snowline: status=canon -->\n\nx\n\n## Child\n\n"
+        "<!-- snowline: status=draft -->\n\nquokka override\n",
+        "# Fenced\n\n```\n<!-- snowline: status=canon -->\n```\n\nquokka\n",
+    ):
+        artifacts.register_artifact(db_session, body=body)
+    assert len(search.corpus_search(db_session, "quokka")["results"]) == 4
+    assert search.corpus_search(db_session, "quokka", meta=canon)["results"] == []
+
+
+def test_empty_meta_is_no_filter_and_numbers_compare_as_text(db_session):
+    artifacts.register_artifact(
+        db_session, body="# Ch\n\n<!-- snowline: chapter=3 -->\n\nquokka\n"
+    )
+    assert search.corpus_search(db_session, "quokka", meta={}) == search.corpus_search(
+        db_session, "quokka"
+    )
+    assert search.corpus_search(db_session, "quokka", meta={"chapter": 3})["results"]
+    assert not search.corpus_search(db_session, "quokka", meta={"chapter": 4})["results"]
+
+
+def test_filtered_scan_is_bounded(db_session, monkeypatch):
+    monkeypatch.setattr(search, "SEARCH_META_SCAN_MAX", 2)
+    for i in range(4):
+        artifacts.register_artifact(
+            db_session, body=f"# D{i}\n\n<!-- snowline: status=canon -->\n\nquokka\n"
+        )
+    out = search.corpus_search(db_session, "quokka", meta={"status": "canon"})
+    assert out["meta_scan_truncated"] is True and out["results_total"] == 2
+    monkeypatch.setattr(search, "SEARCH_META_SCAN_MAX", 500)
+    out = search.corpus_search(db_session, "quokka", meta={"status": "canon"})
+    assert "meta_scan_truncated" not in out and out["results_total"] == 4

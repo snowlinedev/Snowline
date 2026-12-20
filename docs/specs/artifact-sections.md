@@ -289,6 +289,16 @@ best-matching section.
   matching sections that pass the filter, and the result echoes the
   normalized filter as `meta`. A section whose metadata is invalid (§4.2)
   never passes.
+- Under a filter, nothing from a section that does not pass is served. The
+  hit's `snippet` is the passing section's snippet, not the whole-artifact
+  headline. `title` is null unless the body's first heading is in a passing
+  section. The heading path used for ranking holds only the headings of
+  ancestors that pass, so a hidden heading cannot be probed through a visible
+  child. A section `id` is an address and still spells its ancestors' heading
+  slugs, as in the filtered outline (§4.1).
+- The filtered read is bounded at 500 artifact-level matches, best-ranked
+  first. Past that the result carries `meta_scan_truncated: true` and
+  `results_total` is a floor.
 - A section is ranked on its own text (not its subtree) plus its heading
   path: the headings above it and its own. Heading-path words carry
   full-text weight A. So a hit lands on the most specific section, "Vaelor
