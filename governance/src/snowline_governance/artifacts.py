@@ -39,7 +39,7 @@ import uuid
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from snowline_governance import branching, replication_stream
+from snowline_governance import branching, replication_stream, sections
 from snowline_governance.contract import (
     EVENT_ARTIFACT_CODE_REFS_SET,
     EVENT_ARTIFACT_GOVERNS_SET,
@@ -61,7 +61,10 @@ from snowline_governance.models import (
     ArtifactGoverns,
     ArtifactVersion,
 )
-from snowline_governance.milestone_client import MilestoneClient
+from snowline_governance.milestone_client import (
+    MilestoneClient,
+    MilestoneServiceError,
+)
 from snowline_governance.scope_client import ScopeClient
 
 
@@ -309,12 +312,33 @@ def _eligible_leaves(
     transport failure propagates."""
     versions = _live_versions(session, artifact_id)
     stamp_buckets = _bucket_stamps((v.milestone for v in versions), milestone_client)
-    eligible_ids = {
-        v.id
-        for v in versions
-        if _version_bucket(v, stamp_buckets)[0] in _CANONICALITY_BUCKETS
-    }
-    return _induced_leaves(versions, eligible_ids), stamp_buckets, versions
+    return _canonical_leaves(versions, stamp_buckets), stamp_buckets, versions
+
+
+def _canonical_leaves(
+    versions: list["ArtifactVersion"],
+    stamp_buckets: dict[str, tuple[str, bool]],
+    milestone_filter: set[str] | None = None,
+) -> list["ArtifactVersion"]:
+    """The canonical leaves the milestone-aware read serves, newest-first
+    (`[0]` is `current_version`). Default: leaves of the ELIGIBLE subgraph
+    (§6.1.3). With `milestone_filter` (the per-milestone read, §6.1.5): leaves
+    of the subgraph stamped with that milestone's alias set, falling back to
+    the eligible subgraph when nothing carries the stamp. The one place this
+    choice is made, shared by `_artifact_dict` and the section reads."""
+    def _eligible():
+        ids = {
+            v.id
+            for v in versions
+            if _version_bucket(v, stamp_buckets)[0] in _CANONICALITY_BUCKETS
+        }
+        return _induced_leaves(versions, ids)
+
+    if milestone_filter is not None:
+        member_ids = {v.id for v in versions if v.milestone in milestone_filter}
+        leaves = _induced_leaves(versions, member_ids)
+        return leaves or _eligible()
+    return _eligible()
 
 
 _TITLE_MAX = 200
@@ -329,6 +353,11 @@ def derive_title(body: str | None) -> str | None:
     unlabeled doc stays honestly unlabeled — no first-line guessing)."""
     if not body:
         return None
+    # NOTE: this fence rule (any line starting with a marker toggles) is
+    # looser than the section parser's CommonMark rule (`sections._scan`). It
+    # is kept as is on purpose: the title is a STORED value that replication
+    # apply re-derives, so its derivation must not move. The two agree on every
+    # body whose fences are well formed.
     in_fence = False
     for line in body.splitlines():
         stripped = line.strip()
@@ -503,6 +532,17 @@ def _version_dict(
         "relation": v.relation,
         "supersedes_id": str(v.supersedes_id) if v.supersedes_id else None,
         "has_snapshot": v.body_snapshot is not None,
+        # Size signals (artifact-sections.md §5.3), so a lean header tells the
+        # caller whether to read the whole body or reach for the outline. Both
+        # are null without a snapshot. `body_snapshot` is an ordinary (not
+        # deferred) column, so these read a body the row already loaded; the
+        # count is one line scan, no section list is built.
+        "body_chars": (
+            len(v.body_snapshot) if v.body_snapshot is not None else None
+        ),
+        "section_count": (
+            sections.count(v.body_snapshot) if v.body_snapshot is not None else None
+        ),
         "summary": v.summary,
         # The milestone stamp (spec §4 / §6.1). Since #145 this is the CANONICAL
         # address the write path resolved + stored; None on an unstamped version.
@@ -616,22 +656,10 @@ def _artifact_dict(
     structural = _structural_leaves(versions)
     leaf_dicts = [_version_dict(v, bucket=_bkt(v)) for v in structural]
 
-    if milestone_filter is not None:
-        # Per-milestone read (§6.1.5): the leaf of the subgraph stamped with the
-        # target (alias-set matched). No stamped version → the canonical version.
-        member_ids = {v.id for v in versions if v.milestone in milestone_filter}
-        canonical_leaves = _induced_leaves(versions, member_ids)
-        if not canonical_leaves:
-            eligible_ids = {
-                v.id for v in versions if _bkt(v)[0] in _CANONICALITY_BUCKETS
-            }
-            canonical_leaves = _induced_leaves(versions, eligible_ids)
-    else:
-        # Default read: the leaf of the ELIGIBLE subgraph (§6.1.3).
-        eligible_ids = {
-            v.id for v in versions if _bkt(v)[0] in _CANONICALITY_BUCKETS
-        }
-        canonical_leaves = _induced_leaves(versions, eligible_ids)
+    # Default read: the leaf of the ELIGIBLE subgraph (§6.1.3). Per-milestone
+    # read (§6.1.5): the leaf of the subgraph stamped with the target (alias-set
+    # matched); no stamped version → the canonical version.
+    canonical_leaves = _canonical_leaves(versions, stamp_buckets, milestone_filter)
 
     current = None
     if canonical_leaves:
@@ -1361,6 +1389,203 @@ def get_artifact_version(
     v = _require_version(session, a, version_id)
     out = _version_dict(v, include_body=True)
     out["artifact_id"] = str(a.id)
+    return out
+
+
+# --- section reads (artifact-sections.md §5) ---------------------------------
+
+SECTION_READ_DEFAULT_CHARS = 40_000
+SECTION_READ_MAX_CHARS = 120_000
+
+
+def _served_version(
+    session: Session, a: Artifact, milestone_client: MilestoneClient | None
+) -> ArtifactVersion | None:
+    """The version `get_artifact` serves as `current_version` (no `milestone`
+    argument): the newest structural leaf clientless, the newest canonical
+    leaf milestone-aware. Same helpers `_artifact_dict` uses, so the two reads
+    cannot disagree about which version is current."""
+    if milestone_client is None:
+        return _current_version(session, a.id)
+    leaves, _buckets, _versions = _eligible_leaves(session, a.id, milestone_client)
+    return leaves[0] if leaves else None
+
+
+def _section_read_version(
+    session: Session,
+    a: Artifact,
+    version_id,
+    milestone_client: MilestoneClient | None,
+) -> tuple[ArtifactVersion, bool | None]:
+    """`(version, is_current)` for a section read: the named version (which
+    must belong to `a`) or, with none named, the served version."""
+    if version_id is None:
+        served = _served_version(session, a, milestone_client)
+        if served is None:
+            raise ValueError(
+                f"artifact {str(a.id)!r} has no current version to read; pass "
+                "version_id to read a specific version"
+            )
+        return served, True
+    v = _require_version(session, a, version_id)
+    # `is_current` is a courtesy on a named read: it must not make the read
+    # depend on the platform (`get_artifact_version` does not). When the
+    # milestone service is unreachable it is reported as unknown (None).
+    try:
+        served = _served_version(session, a, milestone_client)
+    except MilestoneServiceError:
+        return v, None
+    return v, served is not None and served.id == v.id
+
+
+def _section_header(
+    a: Artifact, v: ArtifactVersion, is_current: bool | None
+) -> dict:
+    return {
+        "artifact_id": str(a.id),
+        "version_id": str(v.id),
+        "title": v.title,
+        "is_current": is_current,
+    }
+
+
+def get_artifact_outline(
+    session: Session,
+    artifact_id: str,
+    version_id: str | None = None,
+    max_level: int | None = None,
+    meta: dict | None = None,
+    milestone_client: MilestoneClient | None = None,
+) -> dict:
+    """The section tree of one version, without bodies (artifact-sections.md
+    §5.1). `version_id` omitted reads the version `get_artifact` serves;
+    given, it must belong to the artifact. `max_level` keeps sections at that
+    heading level or shallower (the preamble always passes; `subtree_chars`
+    still counts hidden descendants). `meta` keeps sections whose effective
+    metadata matches (§4.1, fail closed). A version with no snapshot returns
+    `has_snapshot: false` and no sections. Read-only."""
+    if max_level is not None:
+        if isinstance(max_level, bool) or not isinstance(max_level, int):
+            raise ValueError(f"max_level must be an integer 0-6, got {max_level!r}")
+        if not 0 <= max_level <= 6:
+            raise ValueError(f"max_level must be between 0 and 6, got {max_level}")
+    flt = sections.normalize_meta_filter(meta)
+    a = _require_artifact(session, artifact_id)
+    v, is_current = _section_read_version(session, a, version_id, milestone_client)
+    body = v.body_snapshot
+    out = _section_header(a, v, is_current)
+    out["has_snapshot"] = body is not None
+    out["body_chars"] = len(body) if body is not None else None
+    secs = sections.parse(body)
+    rows: list[dict] = []
+    for s in secs:
+        if max_level is not None and s.level > max_level:
+            continue
+        if not sections.matches_meta(s.meta, flt, s.meta_invalid):
+            continue
+        row = {
+            "id": s.id,
+            "heading": s.heading,
+            "level": s.level,
+            "parent_id": s.parent_id,
+            "chars": s.chars,
+            "subtree_chars": sections.subtree_chars(secs, s),
+            "children": len(s.children),
+        }
+        if s.meta:
+            row["meta"] = s.meta
+        if s.meta_errors:
+            row["meta_errors"] = s.meta_errors
+        if s.meta_invalid:
+            row["meta_invalid"] = True
+        rows.append(row)
+    out["sections_total"] = len(secs)
+    if max_level is not None or flt is not None:
+        out["sections_returned"] = len(rows)
+    out["sections"] = rows
+    return out
+
+
+def get_artifact_section(
+    session: Session,
+    artifact_id: str,
+    section,
+    version_id: str | None = None,
+    include_subsections: bool = True,
+    meta: dict | None = None,
+    max_chars: int | None = None,
+    milestone_client: MilestoneClient | None = None,
+) -> dict:
+    """Read one or more sections' text (artifact-sections.md §5.2). `section`
+    is one reference or a list (full id or unique trailing path segments).
+    With `include_subsections` each is expanded to its subtree; rows come back
+    whole, de-duplicated, in document order, until `max_chars` (default 40,000,
+    capped at 120,000) would be exceeded — then `truncated` and `remaining`
+    say how to continue. Any unresolvable or ambiguous reference fails the
+    whole call with its candidates. Read-only."""
+    refs = [section] if isinstance(section, str) else section
+    if not isinstance(refs, (list, tuple)) or not refs:
+        raise ValueError(
+            "section must be a section id or a non-empty list of section ids"
+        )
+    if max_chars is None:
+        budget = SECTION_READ_DEFAULT_CHARS
+    else:
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+            raise ValueError(f"max_chars must be a positive integer, got {max_chars!r}")
+        if max_chars < 1:
+            raise ValueError(f"max_chars must be at least 1, got {max_chars}")
+        budget = min(max_chars, SECTION_READ_MAX_CHARS)
+    flt = sections.normalize_meta_filter(meta)
+    a = _require_artifact(session, artifact_id)
+    v, is_current = _section_read_version(session, a, version_id, milestone_client)
+    if v.body_snapshot is None:
+        raise ValueError(
+            f"version {str(v.id)!r} has no captured content (has_snapshot: "
+            "false), so it has no sections to read"
+        )
+    secs = sections.parse(v.body_snapshot)
+    named = [sections.resolve(secs, r) for r in refs]
+
+    picked: dict[int, sections.Section] = {}
+    for s in named:
+        for row in (sections.subtree(secs, s) if include_subsections else [s]):
+            picked[row.index] = row
+    named_ids = {s.id for s in named}
+    rows: list[sections.Section] = []
+    filtered_out: list[str] = []
+    for idx in sorted(picked):
+        row = picked[idx]
+        if sections.matches_meta(row.meta, flt, row.meta_invalid):
+            rows.append(row)
+        elif row.id in named_ids:
+            filtered_out.append(row.id)
+
+    returned, rest, over = sections.pack(rows, budget) if rows else ([], [], False)
+    out = _section_header(a, v, is_current)
+    out["sections"] = [
+        {
+            "id": s.id,
+            "heading": s.heading,
+            "level": s.level,
+            "parent_id": s.parent_id,
+            "meta": s.meta,
+            **({"meta_errors": s.meta_errors} if s.meta_errors else {}),
+            **({"meta_invalid": True} if s.meta_invalid else {}),
+            "body": s.text,
+            "chars": s.chars,
+        }
+        for s in returned
+    ]
+    out["chars_returned"] = sum(s.chars for s in returned)
+    out["max_chars"] = budget
+    out["truncated"] = bool(rest)
+    if rest:
+        out["remaining"] = [s.id for s in rest]
+    if over:
+        out["over_budget"] = True
+    if filtered_out:
+        out["filtered_out"] = filtered_out
     return out
 
 

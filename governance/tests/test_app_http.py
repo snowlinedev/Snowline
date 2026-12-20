@@ -80,6 +80,8 @@ def test_remote_surface_served_at_remote_mcp_and_curated(monkeypatch):
             "applicable_decisions",
             "artifacts_for_path",
             "get_artifact",
+            "get_artifact_outline",
+            "get_artifact_section",
             "get_artifact_version",
             "get_decision",
             "governance_corpus_search",
