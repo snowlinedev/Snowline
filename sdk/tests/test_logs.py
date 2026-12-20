@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 
 import pytest
 
@@ -133,18 +134,68 @@ def test_cap_trims_in_place_and_keeps_the_newest_lines(tmp_path):
     assert "\0" not in text  # the writer did not leave a hole
 
 
-def test_cap_handles_a_descriptor_not_opened_for_append(tmp_path):
+def test_cap_leaves_a_descriptor_not_opened_for_append_alone(tmp_path):
+    """A descriptor with its own offset is never trimmed: a concurrent writer
+    would land at the old offset and leave a hole of NUL bytes."""
     path = tmp_path / "snowline-test.out.log"
     size = _fill(path, 2000)
     fd = os.open(path, os.O_WRONLY)
     try:
         os.lseek(fd, 0, os.SEEK_END)
-        assert cap_log_file(fd, max_bytes=size // 2, keep_bytes=10_000) > 0
-        os.write(fd, b"after\n")
+        assert cap_log_file(fd, max_bytes=size // 2, keep_bytes=10_000) == 0
     finally:
         os.close(fd)
+    assert path.stat().st_size == size
+
+
+def test_cap_under_concurrent_append_writers(tmp_path):
+    """The launchd shape: several threads appending while the cap trims. No
+    NUL holes, no torn lines, and the file stays near the cap."""
+    import threading
+
+    path = tmp_path / "snowline-busy.log"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    stop = threading.Event()
+    line = b"x" * 99 + b"\n"
+
+    def write() -> None:
+        while not stop.is_set():
+            os.write(fd, line)
+
+    writers = [threading.Thread(target=write) for _ in range(4)]
+    for w in writers:
+        w.start()
+    try:
+        trims = 0
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            trims += cap_log_file(fd, max_bytes=200_000, keep_bytes=40_000) > 0
+            time.sleep(0.005)
+    finally:
+        stop.set()
+        for w in writers:
+            w.join()
+        os.close(fd)
     data = path.read_bytes()
-    assert b"\0" not in data and data.endswith(b"after\n")
+    assert trims > 0
+    assert b"\0" not in data
+    body = [ln for ln in data.split(b"\n") if ln and b"log trimmed" not in ln]
+    assert all(ln == b"x" * 99 for ln in body)
+
+
+def test_install_does_not_raise_the_root_level_when_asked_not_to():
+    """The front keeps its root at WARNING: hygiene must not turn on every
+    library's INFO lines there."""
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    root.handlers[:] = []
+    root.setLevel(logging.WARNING)
+    try:
+        logs.install_log_hygiene(claim_root=False)
+        assert root.level == logging.WARNING and root.handlers == []
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
 
 
 def test_cap_leaves_small_files_and_non_log_files_alone(tmp_path):

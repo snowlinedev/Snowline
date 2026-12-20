@@ -183,8 +183,8 @@ def cap_log_file(fd: int, max_bytes: int, keep_bytes: int) -> int:
     file and no restart, rename or root access is needed. Lines written between
     the read and the truncate are lost; that window is a few milliseconds.
 
-    Only a path ending in `.log` is touched, so a test runner's capture file or
-    a shell redirect to some other file is never trimmed."""
+    Only a path ending in `.log`, opened in append mode, is touched, so a test
+    runner's capture file or a plain `>` redirect is never trimmed."""
     try:
         info = os.fstat(fd)
     except OSError:
@@ -193,6 +193,16 @@ def cap_log_file(fd: int, max_bytes: int, keep_bytes: int) -> int:
         return 0
     path = _fd_path(fd)
     if path is None or not path.endswith(".log"):
+        return 0
+    # Append mode only (how launchd opens the service logs). On a descriptor
+    # with its own file offset a concurrent writer lands at the old offset
+    # after the truncate and leaves a hole of NUL bytes.
+    try:
+        import fcntl
+
+        if not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND:
+            return 0
+    except (ImportError, OSError):
         return 0
     keep_bytes = max(0, min(keep_bytes, max_bytes))
     try:
@@ -209,13 +219,6 @@ def cap_log_file(fd: int, max_bytes: int, keep_bytes: int) -> int:
             f"{max_bytes}-byte cap; kept the newest {len(tail)} bytes\n"
         ).encode()
         os.ftruncate(fd, 0)
-        try:
-            import fcntl
-
-            if not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND:
-                os.lseek(fd, 0, os.SEEK_SET)
-        except (ImportError, OSError):
-            pass
         os.write(fd, marker + tail)
     except OSError:
         return 0
@@ -250,11 +253,9 @@ _cap_thread: threading.Thread | None = None
 def _cap_forever(interval: float) -> None:
     while True:
         try:
-            for stream in (sys.stdout, sys.stderr):
-                try:
-                    stream.flush()
-                except (OSError, ValueError, AttributeError):
-                    pass
+            # No flush of sys.stdout/stderr here: a daemon thread holding a
+            # buffered stream's lock at interpreter shutdown aborts the
+            # process. Buffered lines reach the file on their own.
             cap_own_logs()
         except Exception:  # noqa: BLE001 - a housekeeping thread must not die
             pass
@@ -280,11 +281,17 @@ def start_log_cap_thread() -> None:
 # --- the one call ----------------------------------------------------------
 
 
-def install_log_hygiene() -> None:
+def install_log_hygiene(*, claim_root: bool = True) -> None:
     """Make this process's logs bounded and datable (idempotent). Call once
-    from the service's app module, before or after the MCP surface is built."""
+    from the service's app module, before or after the MCP surface is built.
+
+    `claim_root=True` suits a service that builds an MCP surface: that library
+    sets the root logger to INFO anyway, so claiming it first changes only the
+    line format. A process that configures its own logging and leaves the root
+    at WARNING (the front) passes `claim_root=False`, or it would start
+    logging every library's INFO lines."""
     root = logging.getLogger()
-    if not root.handlers:
+    if claim_root and not root.handlers:
         # Claim the root before the MCP library's `basicConfig("%(message)s")`
         # does; its call is then a no-op and every line carries a level and name.
         logging.basicConfig(

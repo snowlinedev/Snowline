@@ -618,7 +618,8 @@ def create_app() -> Starlette:
     """uvicorn factory (`uvicorn --factory snowline_platform.front:create_app`)
     — the launchd plist's entry point; config from the environment."""
     _configure_logging()
-    install_log_hygiene()
+    # The front sets up its own logging and keeps the root at WARNING.
+    install_log_hygiene(claim_root=False)
     return build_app(FrontConfig.from_env())
 
 
