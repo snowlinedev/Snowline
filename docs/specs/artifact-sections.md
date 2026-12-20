@@ -270,11 +270,12 @@ best-matching section.
   not change.
 - For each artifact hit on the returned page, the service parses the matched
   version's body and ranks its sections against the same `tsquery` in one
-  statement per page (a `VALUES` list of section texts through
-  `to_tsvector` / `ts_rank` / `ts_headline`). The best section that matches is
-  attached:
+  statement per page (the section texts as bound arrays through `unnest`,
+  then `to_tsvector` / `ts_rank`, and `ts_headline` for the winner only). The
+  best section that matches is attached (ties go to document order):
 
-      "section": {"id", "heading", "level", "meta", "snippet", "rank"},
+      "section": {"id", "heading", "level", "meta", "snippet", "rank",
+                  "matched_on"},
       "sections_matched": int
 
 - When the query's terms are spread across sections so that no single section
@@ -282,8 +283,32 @@ best-matching section.
 - `governance_corpus_search` gains `meta` (§4.1). With it, an artifact hit is
   kept only when at least one **matching** section passes the filter, and
   `section` is the best such one. Decision hits are unaffected by `meta`.
-- Section ranking uses each section's own text, not its subtree, so a hit
-  lands on the most specific section.
+  Because the filter decides which artifacts are hits, it is applied to every
+  artifact-level match before `limit`, and `results_total` counts the
+  artifacts kept (plus decisions). `sections_matched` then counts only the
+  matching sections that pass the filter, and the result echoes the
+  normalized filter as `meta`. A section whose metadata is invalid (§4.2)
+  never passes.
+- Under a filter, nothing from a section that does not pass is served. The
+  hit's `snippet` is the passing section's snippet, not the whole-artifact
+  headline. `title` is null unless the body's first heading is in a passing
+  section. The heading path used for ranking holds only the headings of
+  ancestors that pass, so a hidden heading cannot be probed through a visible
+  child. A section `id` is an address and still spells its ancestors' heading
+  slugs, as in the filtered outline (§4.1).
+- The filtered read is bounded at 500 artifact-level matches, best-ranked
+  first. Past that the result carries `meta_scan_truncated: true` and
+  `results_total` is a floor.
+- A section is ranked on its own text (not its subtree) plus its heading
+  path: the headings above it and its own. Heading-path words carry
+  full-text weight A. So a hit lands on the most specific section, "Vaelor
+  voice" lands on the `Voice` section under `Vaelor` (which never repeats the
+  name), and that section outranks one that only mentions both words in
+  passing. On a tie the earlier section wins, so a parent precedes its
+  children.
+- `matched_on` is `"text"` when the section's own text matches by itself,
+  else `"heading_path"`. `sections_matched` counts matches of the same kind
+  as the winner.
 
 Embeddings are out of scope. `pgvector` is not installed in the governance
 database, and full-text over sections answers the need that prompted this.

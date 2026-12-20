@@ -148,3 +148,25 @@ def test_remote_outline_and_section_read_end_to_end(
     with pytest.raises(Exception, match="ambiguous|no section"):
         _read(surface, "get_artifact_section", artifact_id=art["id"],
               section="missing")
+
+
+def test_remote_search_names_a_section_and_takes_meta(
+    db_session, stub_scope_client, stub_milestone_client
+):
+    from snowline_governance import artifacts
+
+    art = artifacts.register_artifact(db_session, body=_BODY)
+    db_session.commit()
+    surface = build_remote_surface(
+        scope_client=stub_scope_client(TREE),
+        milestone_client=stub_milestone_client({}),
+    )
+    out = _read(surface, "governance_corpus_search", query="part text")
+    (hit,) = out["results"]
+    assert hit["id"] == art["id"] and hit["section"]["id"] == "doc/part"
+    kept = _read(surface, "governance_corpus_search", query="text",
+                 meta={"reveal": "early"})
+    assert [r["section"]["id"] for r in kept["results"]] == ["doc/part"]
+    none = _read(surface, "governance_corpus_search", query="text",
+                 meta={"reveal": "late"})
+    assert none["results"] == []

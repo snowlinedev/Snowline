@@ -131,6 +131,8 @@ Carried over unchanged in shape (a lift, per the develop-in-public carve), minus
   hits over current artifact versions (derived title + body) and current
   decision leaves, scope-narrowable, on the shared read set (both surfaces).
   Superseded artifacts/decisions and historical versions never match.
+  Each artifact hit names its best-matching `section`, and `meta` filters by
+  section metadata (artifact-sections spec §6).
   `artifacts_for_path` (#172) is the reverse code-map read: which live
   artifacts cite a code path in their `code_refs` (exact-or-directory-prefix
   matching in both directions, optional repo narrowing) — one call replacing a
