@@ -1605,3 +1605,53 @@ def test_section_read_max_chars_default_cap_and_validation(db_session):
     for bad in (0, -5, "10"):
         with pytest.raises(ValueError):
             artifacts.get_artifact_section(db_session, art["id"], "a", max_chars=bad)
+
+
+def test_named_version_section_read_survives_a_platform_outage(
+    db_session, stub_milestone_client
+):
+    """A read that names its version must not depend on the milestone service
+    (review F4): `is_current` degrades to unknown, the content still reads."""
+    mc = stub_milestone_client({"org/repo/v1": "active"})
+    art = artifacts.register_artifact(
+        db_session, body="# Doc\ntext\n", governs="org/repo",
+        resolved_scopes=_resolved("org/repo"), milestone="v1",
+        milestone_client=mc,
+    )
+    vid = art["current_version"]["id"]
+    mc.raise_transport = True
+    o = artifacts.get_artifact_outline(
+        db_session, art["id"], version_id=vid, milestone_client=mc
+    )
+    assert o["is_current"] is None and [r["id"] for r in o["sections"]] == ["doc"]
+    s = artifacts.get_artifact_section(
+        db_session, art["id"], "doc", version_id=vid, milestone_client=mc
+    )
+    assert s["is_current"] is None and s["sections"][0]["body"] == "# Doc\ntext\n"
+    # With no version named, the served version is needed: still a hard error.
+    with pytest.raises(MilestoneServiceError):
+        artifacts.get_artifact_outline(db_session, art["id"], milestone_client=mc)
+
+
+def test_section_reads_report_and_withhold_invalid_metadata(db_session):
+    body = (
+        "# Char\n<!-- snowline: reveal=public -->\nok\n"
+        '## Secret\n<!-- snowline: reveal="second-half" -->\nSPOILER\n'
+    )
+    art = artifacts.register_artifact(
+        db_session, body=body, governs="org/repo",
+        resolved_scopes=_resolved("org/repo"),
+    )
+    o = artifacts.get_artifact_outline(db_session, art["id"])
+    assert o["sections"][1]["meta_invalid"] is True
+    o = artifacts.get_artifact_outline(db_session, art["id"], meta={"reveal": "public"})
+    assert [r["id"] for r in o["sections"]] == ["char"]
+    s = artifacts.get_artifact_section(
+        db_session, art["id"], "char", meta={"reveal": "public"}
+    )
+    assert [r["id"] for r in s["sections"]] == ["char"]
+    assert "SPOILER" not in "".join(r["body"] for r in s["sections"])
+    s = artifacts.get_artifact_section(
+        db_session, art["id"], "secret", meta={"reveal": "public"}
+    )
+    assert s["sections"] == [] and s["filtered_out"] == ["char/secret"]

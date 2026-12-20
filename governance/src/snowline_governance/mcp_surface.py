@@ -272,7 +272,7 @@ def _register_read_tools(
         artifact_id: str,
         version_id: str | None = None,
         max_level: int | None = None,
-        meta: dict[str, str | list[str]] | None = None,
+        meta: dict | None = None,
     ) -> dict:
         """List the sections of an artifact version, without their text. Use it
         before reading a large document: it shows what the document contains
@@ -287,7 +287,9 @@ def _register_read_tools(
         text), `subtree_chars` (its own text plus all subsections),
         `children`, and `meta` (its metadata, inherited from parent sections,
         from a `<!-- snowline: key=value -->` line under the heading; omitted
-        when empty). `meta_errors` lists malformed metadata, if any.
+        when empty). `meta_errors` lists problems with a section's metadata,
+        and `meta_invalid: true` marks a section (and everything under it)
+        whose metadata cannot be trusted: it never matches a `meta` filter.
 
         `version_id` omitted reads the version `get_artifact` serves as
         `current_version`; pass one to read a competing or superseded version
@@ -324,7 +326,7 @@ def _register_read_tools(
         section: str | list[str],
         version_id: str | None = None,
         include_subsections: bool = True,
-        meta: dict[str, str | list[str]] | None = None,
+        meta: dict | None = None,
         max_chars: int | None = None,
     ) -> dict:
         """Read the text of one or more sections of an artifact version. Get the

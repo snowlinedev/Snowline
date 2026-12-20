@@ -136,6 +136,11 @@ def test_remote_outline_and_section_read_end_to_end(
     )
     assert [r["id"] for r in s["sections"]] == ["doc/part"]
     assert s["filtered_out"] == ["doc"]
+    # A numeric filter value is accepted and compared as text (it matches
+    # nothing here; it must not be a validation error).
+    o = _read(surface, "get_artifact_outline", artifact_id=art["id"],
+              meta={"chapter": 3})
+    assert o["sections"] == []
 
     with pytest.raises(Exception, match="unknown parameter"):
         _read(surface, "get_artifact_section", artifact_id=art["id"],

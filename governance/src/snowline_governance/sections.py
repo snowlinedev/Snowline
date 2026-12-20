@@ -7,8 +7,7 @@ version is addressable by section the moment it exists.
 
 This module has no database or SQLAlchemy imports. It provides:
 
-  - `iter_lines`: the line scanner with the fence rule, shared with
-    `artifacts.derive_title` so the two can never disagree about what is code.
+  - `iter_lines`: the line scanner with the CommonMark fence rule.
   - `parse`: body -> `Section` list (own text, level, heading, parent, path
     id, metadata from the `<!-- snowline: ... -->` line, effective metadata).
   - `count`: the section count without building the list.
@@ -82,6 +81,9 @@ class Section:
     own_meta: dict[str, str] = field(default_factory=dict)
     meta: dict[str, str] = field(default_factory=dict)
     meta_errors: list[str] = field(default_factory=list)
+    # True when this section's metadata, or an ancestor's, cannot be trusted
+    # (see `_first_meta`). Such a section never matches a meta filter.
+    meta_invalid: bool = False
     explicit_id: str | None = None
     children: list[str] = field(default_factory=list)
 
@@ -90,31 +92,60 @@ class Section:
         return len(self.text)
 
 
-# --- line scanning (shared with artifacts.derive_title) ----------------------
+# --- line scanning ------------------------------------------------------------
 
 
-def is_fence(stripped: str) -> bool:
-    """True when a stripped line opens or closes a fenced code block."""
-    return stripped.startswith(("```", "~~~"))
+# A fence line: up to three spaces of indentation, then three or more backticks
+# or tildes, then the rest of the line (the info string on an opener).
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _scan(body: str) -> tuple[list[tuple[str, str, bool]], int | None]:
+    """Every line of `body` as `(line, stripped, is_code)`, line endings kept
+    on `line`, plus the index of the line that opened a fence which never
+    closed (None when every fence closed).
+
+    Fences follow CommonMark: an opener is three or more backticks or tildes
+    (a backtick opener's info string may not contain a backtick, so a line
+    that merely starts with inline code such as "```foo``` is the command" is
+    text). The closer must use the same character, be at least as long as the
+    opener, and carry nothing after it. A shorter or different marker inside
+    an open fence is code, so a fenced example may itself contain fences. An
+    unclosed fence runs to the end of the body.
+
+    This is stricter than the rule `artifacts.derive_title` uses (any line
+    starting with a marker toggles). The two agree on every body whose fences
+    are well formed."""
+    rows: list[tuple[str, str, bool]] = []
+    fence: tuple[str, int] | None = None
+    opened_at: int | None = None
+    for i, line in enumerate(body.splitlines(keepends=True)):
+        stripped = line.strip()
+        m = _FENCE_RE.fullmatch(line.rstrip())
+        if fence is None:
+            if m is not None and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+                fence = (m.group(1)[0], len(m.group(1)))
+                opened_at = i
+                rows.append((line, stripped, True))
+            else:
+                rows.append((line, stripped, False))
+            continue
+        if (
+            m is not None
+            and m.group(1)[0] == fence[0]
+            and len(m.group(1)) >= fence[1]
+            and not m.group(2).strip()
+        ):
+            fence = None
+            opened_at = None
+        rows.append((line, stripped, True))
+    return rows, opened_at
 
 
 def iter_lines(body: str) -> Iterator[tuple[str, str, bool]]:
-    """Yield `(line, stripped, is_code)` for every line of `body`, line endings
-    kept on `line` (so the lines concatenate back to `body`). `is_code` is True
-    for a fence line and for every line inside a fence.
-
-    The fence rule is deliberately the one `derive_title` has always used: any
-    stripped line starting with ``` or ~~~ toggles the fence state (the two
-    markers are not distinguished, and indentation is ignored). `derive_title`
-    calls this, so sections and the derived title cannot drift apart."""
-    in_fence = False
-    for line in body.splitlines(keepends=True):
-        stripped = line.strip()
-        if is_fence(stripped):
-            in_fence = not in_fence
-            yield line, stripped, True
-            continue
-        yield line, stripped, in_fence
+    """Yield `(line, stripped, is_code)` for every line of `body` (see
+    `_scan`). The lines concatenate back to `body`."""
+    yield from _scan(body)[0]
 
 
 def heading_of(stripped: str) -> tuple[int, str] | None:
@@ -155,7 +186,7 @@ def parse_meta_line(stripped: str) -> tuple[dict[str, str], list[str]] | None:
     """Parse a `<!-- snowline: k=v ... -->` line. None when the line is not a
     snowline metadata comment (any other comment is ordinary text). Malformed
     pairs and repeated keys are reported in the returned error list, never
-    raised; a repeated key keeps its last value."""
+    raised. Any error makes the section's metadata invalid (`_first_meta`)."""
     m = _META_LINE_RE.fullmatch(stripped)
     if m is None:
         return None
@@ -171,38 +202,86 @@ def parse_meta_line(stripped: str) -> tuple[dict[str, str], list[str]] | None:
             continue
         key, value = pm.group(1), pm.group(2)
         if key in pairs:
-            errors.append(f"key {key!r} given more than once; the last value is used")
+            errors.append(f"key {key!r} given more than once")
         pairs[key] = value
     return pairs, errors
 
 
-def _first_meta(lines: list[str]) -> tuple[dict[str, str], list[str]]:
-    """Metadata from the first non-blank line AFTER the heading line of a
-    section's own lines (`lines[0]` is the heading). Only that one line is
-    considered; a metadata comment further down is ordinary text."""
-    for line in lines[1:]:
+# A comment that is evidently MEANT as section metadata, well formed or not.
+_META_ATTEMPT_RE = re.compile(r"<!--\s*snowline\b", re.IGNORECASE)
+_META_HELP = (
+    "section metadata must be one line directly under the heading, written "
+    "<!-- snowline: key=value key=value -->"
+)
+
+
+def _first_meta(
+    lines: list[tuple[str, bool]],
+) -> tuple[dict[str, str], list[str], bool]:
+    """`(pairs, errors, invalid)` for a section's own lines (`lines[0]` is the
+    heading; each entry is `(line, is_code)`).
+
+    Metadata is read from the first non-blank line after the heading, and only
+    from there. `invalid` is True when the author evidently tried to write
+    metadata and it cannot be trusted: a malformed pair, a repeated key, a
+    `snowline` comment that is not the one-line form, or one that is not on
+    the first line under the heading. An invalid section never matches a meta
+    filter (the filter fails closed), so a typo in a restriction can never
+    fall back to a parent's more permissive value. A `snowline` comment inside
+    a fence or indented four or more spaces is an example, not an attempt."""
+    pairs: dict[str, str] = {}
+    errors: list[str] = []
+    seen_first = False
+    for line, is_code in lines[1:]:
         stripped = line.strip()
         if not stripped:
             continue
-        parsed = parse_meta_line(stripped)
-        return parsed if parsed is not None else ({}, [])
-    return {}, []
+        attempt = (
+            not is_code
+            and not line.startswith(("    ", "\t"))
+            and _META_ATTEMPT_RE.match(stripped) is not None
+        )
+        if not seen_first:
+            seen_first = True
+            if not attempt:
+                continue
+            parsed = parse_meta_line(stripped)
+            if parsed is None:
+                errors.append(f"metadata comment not understood: {_META_HELP}")
+            else:
+                pairs, errs = parsed
+                errors.extend(errs)
+            continue
+        if attempt:
+            errors.append(
+                f"metadata comment ignored, it is not on the first line under "
+                f"the heading: {_META_HELP}"
+            )
+    return pairs, errors, bool(errors)
 
 
 # --- parsing -----------------------------------------------------------------
 
 
-def _split(body: str) -> list[tuple[int, str | None, list[str]]]:
+def _split(
+    body: str,
+) -> tuple[list[tuple[int, str | None, list[tuple[str, bool]]]], int | None]:
     """Split a body into raw chunks `(level, heading, lines)`: the text before
-    the first heading (level 0, heading None) then one chunk per heading."""
-    chunks: list[tuple[int, str | None, list[str]]] = [(0, None, [])]
-    for line, stripped, is_code in iter_lines(body):
+    the first heading (level 0, heading None) then one chunk per heading. Each
+    line is `(line, is_code)`. Also returns the index of the chunk holding a
+    fence that never closed (None when every fence closed)."""
+    chunks: list[tuple[int, str | None, list[tuple[str, bool]]]] = [(0, None, [])]
+    rows, opened_at = _scan(body)
+    unclosed_chunk: int | None = None
+    for i, (line, stripped, is_code) in enumerate(rows):
         h = None if is_code else heading_of(stripped)
         if h is not None:
-            chunks.append((h[0], h[1], [line]))
+            chunks.append((h[0], h[1], [(line, False)]))
         else:
-            chunks[-1][2].append(line)
-    return chunks
+            chunks[-1][2].append((line, is_code))
+        if i == opened_at:
+            unclosed_chunk = len(chunks) - 1
+    return chunks, unclosed_chunk
 
 
 def parse(body: str | None) -> list[Section]:
@@ -216,16 +295,18 @@ def parse(body: str | None) -> list[Section]:
     of the first section's own text instead, so the invariant still holds."""
     if not body:
         return []
-    chunks = _split(body)
+    chunks, unclosed_chunk = _split(body)
     _, _, pre_lines = chunks[0]
-    pre_text = "".join(pre_lines)
+    pre_text = "".join(line for line, _code in pre_lines)
     heading_chunks = chunks[1:]
     if not pre_text.strip():
         if not heading_chunks:
             return []
         # Blank text before the first heading: fold it into that section.
         lvl, head, lines = heading_chunks[0]
-        heading_chunks[0] = (lvl, head, [pre_text, *lines] if pre_text else lines)
+        heading_chunks[0] = (
+            lvl, head, [(pre_text, False), *lines] if pre_text else lines
+        )
         pre_text = ""
 
     out: list[Section] = []
@@ -248,14 +329,23 @@ def parse(body: str | None) -> list[Section]:
     # Stack of open heading sections (the preamble is never a parent).
     stack: list[Section] = []
     used: dict[str | None, set[str]] = {}
-    for level, heading, lines in heading_chunks:
-        text = "".join(lines)
+    next_suffix: dict[tuple[str | None, str], int] = {}
+    for chunk_no, (level, heading, lines) in enumerate(heading_chunks, start=1):
+        text = "".join(line for line, _code in lines)
         # The heading line is the first line that is not the folded blank
         # prefix; metadata is read from the first non-blank line after it.
         heading_at = 0
-        if lines and not lines[0].strip():
+        if lines and not lines[0][0].strip():
             heading_at = 1
-        own_meta, meta_errors = _first_meta(lines[heading_at:])
+        own_meta, meta_errors, own_invalid = _first_meta(lines[heading_at:])
+        if chunk_no == unclosed_chunk:
+            # Everything after an unclosed fence is code, including any later
+            # heading and its metadata. Do not let this section vouch for it.
+            meta_errors.append(
+                "a code fence opened in this section is never closed, so the "
+                "rest of the document is part of this section"
+            )
+            own_invalid = True
 
         while stack and stack[-1].level >= level:
             stack.pop()
@@ -281,9 +371,10 @@ def parse(body: str | None) -> list[Section]:
                     f"id={explicit_id!r} is already used by a sibling; "
                     "a numeric suffix was added"
                 )
-            n = 2
+            n = next_suffix.get((parent_id, segment), 2)
             while f"{segment}-{n}" in siblings:
                 n += 1
+            next_suffix[(parent_id, segment)] = n + 1
             segment = f"{segment}-{n}"
         siblings.add(segment)
         sid = f"{parent_id}/{segment}" if parent_id else segment
@@ -302,6 +393,7 @@ def parse(body: str | None) -> list[Section]:
             own_meta=own_meta,
             meta=effective,
             meta_errors=meta_errors,
+            meta_invalid=own_invalid or (parent.meta_invalid if parent else False),
             explicit_id=explicit_id,
         )
         if parent is not None:
@@ -429,12 +521,20 @@ def normalize_meta_filter(meta) -> dict[str, frozenset[str]] | None:
     return out or None
 
 
-def matches_meta(effective: dict[str, str], flt: dict[str, frozenset[str]] | None) -> bool:
+def matches_meta(
+    effective: dict[str, str],
+    flt: dict[str, frozenset[str]] | None,
+    invalid: bool = False,
+) -> bool:
     """True when, for every filtered key, the section's EFFECTIVE value is one
-    of the allowed values. A section with no effective value for a filtered key
-    does not match (fail closed)."""
+    of the allowed values. Fails closed: a section with no effective value for
+    a filtered key does not match, and neither does one whose metadata is
+    `invalid` (`Section.meta_invalid`), whatever values it appears to carry.
+    With no filter everything matches."""
     if not flt:
         return True
+    if invalid:
+        return False
     for key, allowed in flt.items():
         value = effective.get(key)
         if value is None or value not in allowed:

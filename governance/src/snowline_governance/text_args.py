@@ -83,8 +83,9 @@ class TextSafeFuncMetadata(FuncMetadata):
         parsed = super().pre_parse_json(decodable)
         # A string param that also takes a container (`section: str |
         # list[str]`) must not lose the string to a JSON scalar its
-        # annotation cannot hold: `"null"` decoding to None, or `"true"` to
-        # True, would only fail validation. Keep the text as sent instead.
+        # annotation cannot hold: `"null"` decoding to None would only fail
+        # validation. Keep the text as sent instead. (FastMCP itself already
+        # keeps a string that decodes to a str, number or bool.)
         for key, rejected in self._scalar_rejects.items():
             if (
                 key in parsed
@@ -120,9 +121,10 @@ def _members(annotation: Any) -> set[Any]:
 
 
 def _scalar_rejects(meta: FuncMetadata) -> dict[str, tuple[type, ...]]:
-    """For each non-text param that admits plain `str`: the JSON scalar types
-    (None, bool) its annotation does NOT admit. A decode to one of those is
-    reverted to the original string by `TextSafeFuncMetadata`."""
+    """For each non-text param that admits plain `str` but not None: the
+    decoded type (NoneType) to revert to the original string in
+    `TextSafeFuncMetadata`. None is the only JSON scalar FastMCP's own
+    pre-parse lets through for such a param."""
     out: dict[str, tuple[type, ...]] = {}
     for name, info in meta.arg_model.model_fields.items():
         if is_text_only(info.annotation):
@@ -130,7 +132,7 @@ def _scalar_rejects(meta: FuncMetadata) -> dict[str, tuple[type, ...]]:
         members = _members(info.annotation)
         if str not in members:
             continue
-        rejected = tuple(t for t in (type(None), bool) if t not in members)
+        rejected = tuple(t for t in (type(None),) if t not in members)
         if rejected:
             out[name] = rejected
             if info.alias:

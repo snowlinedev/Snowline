@@ -37,15 +37,23 @@ versioned with the text it describes.
 - A section starts at a markdown ATX heading (`#` through `######`, followed by
   a space) and runs to the next heading of any level. That text, heading line
   included, is the section's **own text**.
-- Headings inside fenced code blocks (``` or `~~~`) are not headings. This is
-  the same fence rule `derive_title` applies; the two must agree, so the first
-  section's heading equals the derived title. The rule lives in one shared
-  scanner (`sections.iter_lines`) that `derive_title` also calls. Headings are
-  matched on the stripped line (indentation ignored) and the heading text is
-  derived exactly as `derive_title` derives it. `derive_title` itself is
-  looser and unchanged: it also takes `#tag` (no space) and 7+ `#` lines as a
-  title. No live body (361 versions, 2026-12-19) has such a line before its
-  first real heading.
+- Headings inside fenced code blocks are not headings. Fences follow
+  CommonMark: an opener is three or more backticks or tildes, indented at
+  most three spaces (a backtick opener's info string may not contain a
+  backtick, so a line that starts with inline code is text); the closer uses
+  the same character, is at least as long, and has nothing after it. A
+  shorter or different marker inside an open fence is code, so a fenced
+  example can contain fences. An unclosed fence runs to the end of the body,
+  and the section it opened in is marked `meta_invalid` (§4.2), because it
+  has swallowed whatever followed.
+- Headings are matched on the stripped line (indentation ignored) and the
+  heading text is derived as `derive_title` derives it.
+- `derive_title` is deliberately NOT changed. The title is a stored value
+  that replication apply re-derives, so its rule must not move. It is looser:
+  any line starting with a fence marker toggles code, and `#tag` (no space)
+  or 7+ `#` count as a title. The two agree on every well-formed body; on all
+  361 live bodies (2026-12-19) the first section heading equals the derived
+  title.
 - Setext headings (underlined with `===` / `---`) are not recognised. No
   current artifact uses them.
 - Text before the first heading is the **preamble**: a section with id
@@ -109,9 +117,10 @@ Metadata is one HTML comment on the first non-blank line after the heading:
 - The comment must start with `snowline:`. Anything else is ordinary text.
 - It holds space-separated `key=value` pairs. Keys match `[a-z][a-z0-9_-]*`.
   Values are tokens matching `[A-Za-z0-9._:/-]+` (no spaces, no quotes). A
-  malformed pair is ignored and reported in the section's `meta_errors`; it
-  never fails the read. A key given twice keeps the last value and is reported.
-  The comment must be on one line. The preamble has no metadata line.
+  malformed pair or a key given twice is reported in the section's
+  `meta_errors` and makes the section's metadata invalid (§4.2); it never
+  fails the read. The comment must be on one line. The preamble has no
+  metadata line.
 - `id` is reserved (§3.2) and is not returned as metadata.
 - Keys are free-form. Governance does not interpret them. Conventions so far:
   `reveal` (story: when a fact may be used or published), `status`, `audience`.
@@ -141,6 +150,32 @@ filter; every row carries its effective metadata.
 An empty object means no filter. Numbers are compared as their text. Filtering
 on `id` is refused (an explicit id is an address, not metadata).
 
+### 4.2 Invalid metadata
+
+A typo in a restriction must never fall back to a parent's more permissive
+value. So when an author evidently tried to write metadata and it cannot be
+trusted, the section is marked **`meta_invalid`**, and so is every section
+under it. An invalid section **never matches a `meta` filter**, whatever
+values it appears to carry. Without a filter it reads normally.
+
+A section is invalid when:
+
+- its metadata line has a malformed pair (`reveal="x"`, `Reveal=x`,
+  `reveal = x`, a trailing comma) or repeats a key;
+- the first line under the heading is a comment that mentions `snowline` but
+  is not the one-line `<!-- snowline: ... -->` form (missing colon, closed on
+  a later line);
+- a `snowline` comment appears anywhere else in the section's own text
+  instead of on the first line under the heading;
+- a code fence opened in it is never closed (§3.1).
+
+A `snowline` comment inside a fence, or indented four or more spaces, is an
+example and is ignored. A bad explicit `id=` is reported in `meta_errors` but
+does not invalidate the metadata: it affects the address, not what is safe.
+
+Outline and section rows carry `meta_invalid: true` and the reasons in
+`meta_errors`, so an unfiltered read shows the author what to fix.
+
 ## 5. Tools
 
 Both are registered in `_register_read_tools`, so they appear on `main`,
@@ -153,7 +188,7 @@ Both are registered in `_register_read_tools`, so they appear on `main`,
 Returns the section tree without bodies:
 
     {
-      "artifact_id", "version_id", "title", "is_current": bool,
+      "artifact_id", "version_id", "title", "is_current": bool | null,
       "body_chars": int, "sections_total": int,
       "sections": [
         {"id", "heading", "level", "parent_id",
@@ -166,6 +201,9 @@ Returns the section tree without bodies:
 
 - `version_id` omitted reads the version `get_artifact` would serve (the
   milestone-aware canonical version). Given, it must belong to the artifact.
+  On a named read `is_current` says whether that version is the served one;
+  it is null when the milestone service cannot be reached (the read itself
+  does not depend on it).
 - `max_level` keeps sections at that heading level or shallower. Their
   `subtree_chars` still count the hidden descendants. The preamble (level 0)
   always passes.
@@ -284,8 +322,14 @@ The work item left three questions open. This spec answers them:
 Increment 1:
 
 - Round-trip: for every fixture body, concatenated own texts equal the body.
-- Fences: a `#` line inside a fenced block is not a section; the first
-  section's heading equals `derive_title(body)`.
+- Fences: a `#` line inside a fenced block is not a section, including in
+  nested and mixed fences; a line starting with inline triple backticks does
+  not open a fence; the first section's heading equals `derive_title(body)`
+  for well-formed bodies.
+- Invalid metadata (§4.2): each listed case is excluded by a filter that its
+  parent's value would have passed, along with its subsections.
+- A read that names `version_id` succeeds when the milestone service is
+  unreachable, with `is_current: null`.
 - Ids: repeated headings under different parents get distinct path ids;
   duplicate siblings get `-2`; an explicit `id=` replaces the slug for the
   section and its descendants; inserting an unrelated earlier section changes

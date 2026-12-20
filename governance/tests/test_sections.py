@@ -384,3 +384,109 @@ def test_pack_first_row_over_budget_returned_whole():
     got, rest, over = S.pack(secs, 50)
     assert [s.id for s in got] == ["s0"] and over is True
     assert [s.id for s in rest] == ["s1"]
+
+
+# --- the filter fails closed on untrustworthy metadata (review F1-F3) --------
+
+PUBLIC = S.normalize_meta_filter({"reveal": "public"})
+
+
+def _leaks(body: str) -> list[str]:
+    """Ids a `reveal=public` filter would return."""
+    return [
+        s.id for s in S.parse(body) if S.matches_meta(s.meta, PUBLIC, s.meta_invalid)
+    ]
+
+
+@pytest.mark.parametrize(
+    "meta_line",
+    [
+        '<!-- snowline: reveal="second-half" -->',   # quoted value
+        "<!-- snowline: Reveal=second-half -->",     # uppercase key
+        "<!-- snowline: reveal = second-half -->",   # spaces around =
+        "<!-- snowline: reveal=second-half, status=canon -->",  # comma
+        "<!-- snowline reveal=second-half -->",      # missing colon
+        "<!-- Snowline: reveal=second-half",         # closed on a later line
+        "<!-- snowline: reveal=second-half reveal=public -->",  # repeated key
+    ],
+)
+def test_a_broken_restriction_never_inherits_the_parents_value(meta_line):
+    body = (
+        "# Char\n<!-- snowline: reveal=public -->\nok\n"
+        f"## Secret\n{meta_line}\nSPOILER\n### Deeper\nalso hidden\n"
+    )
+    secs = {s.id: s for s in S.parse(body)}
+    assert _leaks(body) == ["char"]
+    assert secs["char/secret"].meta_invalid and secs["char/secret"].meta_errors
+    # The whole subtree under a broken section is untrusted.
+    assert secs["char/secret/deeper"].meta_invalid
+    # With no filter nothing is hidden: invalid only affects filtering.
+    assert all(S.matches_meta(s.meta, None, s.meta_invalid) for s in secs.values())
+
+
+def test_a_misplaced_metadata_comment_invalidates_the_section():
+    body = (
+        "# Char\n<!-- snowline: reveal=public -->\n"
+        "## Secret\nA paragraph first.\n<!-- snowline: reveal=second-half -->\nSPOILER\n"
+    )
+    assert _leaks(body) == ["char"]
+
+
+def test_metadata_shown_as_an_example_is_not_an_attempt():
+    body = (
+        "# Doc\n<!-- snowline: reveal=public -->\nWrite it like this:\n\n"
+        "    <!-- snowline: reveal=second-half -->\n\n"
+        "```\n<!-- snowline: nonsense -->\n```\n"
+    )
+    (sec,) = S.parse(body)
+    assert not sec.meta_invalid and not sec.meta_errors
+    assert _leaks(body) == ["doc"]
+
+
+def test_a_malformed_explicit_id_does_not_invalidate_metadata():
+    body = "# Doc\n<!-- snowline: reveal=public id=-bad -->\ntext\n"
+    (sec,) = S.parse(body)
+    assert sec.meta_errors and not sec.meta_invalid
+    assert _leaks(body) == ["doc"]
+
+
+# --- fences follow CommonMark (review F2) ------------------------------------
+
+
+def test_inline_code_at_line_start_does_not_open_a_fence():
+    body = (
+        "# Char\n<!-- snowline: reveal=public -->\n```foo``` is the command\n"
+        "## Secret\n<!-- snowline: reveal=second-half -->\nSPOILER\n"
+    )
+    assert [s.id for s in S.parse(body)] == ["char", "char/secret"]
+    assert _leaks(body) == ["char"]
+
+
+def test_nested_and_mixed_fences_do_not_mint_sections():
+    for outer, inner in (("````", "```"), ("~~~", "```"), ("```", "~~~")):
+        body = (
+            "# Notes\n<!-- snowline: reveal=second-half -->\n"
+            f"{outer}md\n{inner}\n## Example\n<!-- snowline: reveal=public -->\n"
+            f"{inner}\n{outer}\nSPOILER after example\n"
+        )
+        secs = S.parse(body)
+        assert [s.id for s in secs] == ["notes"], (outer, inner)
+        assert _leaks(body) == []
+        assert "".join(s.text for s in secs) == body
+
+
+def test_an_unclosed_fence_invalidates_the_section_that_swallows_the_rest():
+    body = (
+        "# Char\n<!-- snowline: reveal=public -->\n```\ncode\n"
+        "## Secret\n<!-- snowline: reveal=second-half -->\nSPOILER\n"
+    )
+    (sec,) = S.parse(body)
+    assert sec.meta_invalid and "never closed" in sec.meta_errors[0]
+    assert _leaks(body) == []
+
+
+def test_many_duplicate_siblings_stay_fast_and_unique():
+    body = "# Top\n" + "## Same\nx\n" * 3000
+    secs = S.parse(body)
+    assert len({s.id for s in secs}) == 3001
+    assert secs[-1].id == "top/same-3000"

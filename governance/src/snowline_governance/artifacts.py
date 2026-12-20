@@ -61,7 +61,10 @@ from snowline_governance.models import (
     ArtifactGoverns,
     ArtifactVersion,
 )
-from snowline_governance.milestone_client import MilestoneClient
+from snowline_governance.milestone_client import (
+    MilestoneClient,
+    MilestoneServiceError,
+)
 from snowline_governance.scope_client import ScopeClient
 
 
@@ -350,11 +353,20 @@ def derive_title(body: str | None) -> str | None:
     unlabeled doc stays honestly unlabeled — no first-line guessing)."""
     if not body:
         return None
-    # A `# comment` (or shebang) inside a fenced code block is not a heading —
-    # the shared scanner tracks fence state so a doc OPENING with code stays
-    # honest, and the section parser (`sections.parse`) uses the same rule.
-    for _line, stripped, is_code in sections.iter_lines(body):
-        if is_code:
+    # NOTE: this fence rule (any line starting with a marker toggles) is
+    # looser than the section parser's CommonMark rule (`sections._scan`). It
+    # is kept as is on purpose: the title is a STORED value that replication
+    # apply re-derives, so its derivation must not move. The two agree on every
+    # body whose fences are well formed.
+    in_fence = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        # A `# comment` (or shebang) inside a fenced code block is not a
+        # heading — track fence state so a doc OPENING with code stays honest.
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
             continue
         if stripped.startswith("#"):
             text = stripped.lstrip("#").strip()
@@ -1404,11 +1416,11 @@ def _section_read_version(
     a: Artifact,
     version_id,
     milestone_client: MilestoneClient | None,
-) -> tuple[ArtifactVersion, bool]:
+) -> tuple[ArtifactVersion, bool | None]:
     """`(version, is_current)` for a section read: the named version (which
     must belong to `a`) or, with none named, the served version."""
-    served = _served_version(session, a, milestone_client)
     if version_id is None:
+        served = _served_version(session, a, milestone_client)
         if served is None:
             raise ValueError(
                 f"artifact {str(a.id)!r} has no current version to read; pass "
@@ -1416,10 +1428,19 @@ def _section_read_version(
             )
         return served, True
     v = _require_version(session, a, version_id)
+    # `is_current` is a courtesy on a named read: it must not make the read
+    # depend on the platform (`get_artifact_version` does not). When the
+    # milestone service is unreachable it is reported as unknown (None).
+    try:
+        served = _served_version(session, a, milestone_client)
+    except MilestoneServiceError:
+        return v, None
     return v, served is not None and served.id == v.id
 
 
-def _section_header(a: Artifact, v: ArtifactVersion, is_current: bool) -> dict:
+def _section_header(
+    a: Artifact, v: ArtifactVersion, is_current: bool | None
+) -> dict:
     return {
         "artifact_id": str(a.id),
         "version_id": str(v.id),
@@ -1460,7 +1481,7 @@ def get_artifact_outline(
     for s in secs:
         if max_level is not None and s.level > max_level:
             continue
-        if not sections.matches_meta(s.meta, flt):
+        if not sections.matches_meta(s.meta, flt, s.meta_invalid):
             continue
         row = {
             "id": s.id,
@@ -1475,6 +1496,8 @@ def get_artifact_outline(
             row["meta"] = s.meta
         if s.meta_errors:
             row["meta_errors"] = s.meta_errors
+        if s.meta_invalid:
+            row["meta_invalid"] = True
         rows.append(row)
     out["sections_total"] = len(secs)
     if max_level is not None or flt is not None:
@@ -1533,7 +1556,7 @@ def get_artifact_section(
     filtered_out: list[str] = []
     for idx in sorted(picked):
         row = picked[idx]
-        if sections.matches_meta(row.meta, flt):
+        if sections.matches_meta(row.meta, flt, row.meta_invalid):
             rows.append(row)
         elif row.id in named_ids:
             filtered_out.append(row.id)
@@ -1548,6 +1571,7 @@ def get_artifact_section(
             "parent_id": s.parent_id,
             "meta": s.meta,
             **({"meta_errors": s.meta_errors} if s.meta_errors else {}),
+            **({"meta_invalid": True} if s.meta_invalid else {}),
             "body": s.text,
             "chars": s.chars,
         }
