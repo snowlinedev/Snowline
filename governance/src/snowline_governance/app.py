@@ -20,12 +20,15 @@ the surface is up.
 from __future__ import annotations
 
 import contextlib
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
 from fastapi import FastAPI
+from snowline_plugin_sdk.logs import install_log_hygiene
 from snowline_plugin_sdk.registration import install_heartbeat_httpx_filter
+from snowline_plugin_sdk.startup import run_when_database_ready
 from snowline_plugin_sdk.replication.admin import build_replication_router
 from snowline_plugin_sdk.replication.health import (
     apply_to_health,
@@ -49,6 +52,8 @@ from snowline_governance.milestone_client import MilestoneClient
 from snowline_governance.replication_stream import INGEST_PATH
 from snowline_governance.scope_client import HttpScopeClient, ScopeClient
 from snowline_governance.ui_api import router as ui_api_router
+
+log = logging.getLogger("snowline_governance.app")
 
 
 def _migrate_to_head() -> None:
@@ -84,6 +89,8 @@ def create_app(
     # httpx logger — governance's scope reads and webhook deliveries still
     # trace through (idempotent; rationale lives with the filter in the SDK).
     install_heartbeat_httpx_filter()
+    # Bounded, timestamped logs without probe noise (issue #370).
+    install_log_hygiene()
     main_surface = build_main_surface(
         scope_client=scope_client, milestone_client=milestone_client
     )
@@ -98,7 +105,9 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
         if getattr(app.state, "migrate_on_startup", True):
-            _migrate_to_head()
+            # Wait out a database outage instead of exiting into a launchd
+            # restart loop (issue #370).
+            await run_when_database_ready(_migrate_to_head, logger=log)
         # Each FastMCP surface owns a session manager that must be entered for the
         # app lifespan (the monolith pattern). Both the `main` and `shadow`
         # surfaces run for the whole app lifespan.

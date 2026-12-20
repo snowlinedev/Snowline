@@ -47,6 +47,7 @@ from typing import NamedTuple
 import anyio
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from snowline_plugin_sdk.logs import FailureStreak
 
 from snowline_governance import decisions, shadow
 from snowline_governance.db import session_scope
@@ -639,6 +640,8 @@ async def shadow_turn_loop(scope_client: ScopeClient | None = None) -> None:
     claims: dict[uuid.UUID, float] = {}
     warned_missing = False
     log.info("shadow turn-runner started (poll=%ss)", _poll_seconds())
+    # One traceback per failure streak, then a line per repeat (issue #370).
+    streak = FailureStreak(log, "shadow turn tick")
     while True:
         try:
             binary = shutil.which(_codex_bin())
@@ -670,6 +673,8 @@ async def shadow_turn_loop(scope_client: ScopeClient | None = None) -> None:
                     ),
                     abandon_on_cancel=True,
                 )
-        except Exception:
-            log.exception("shadow turn tick failed; loop continues")
+        except Exception as exc:
+            streak.failed(exc)
+        else:
+            streak.succeeded()
         await anyio.sleep(_poll_seconds())

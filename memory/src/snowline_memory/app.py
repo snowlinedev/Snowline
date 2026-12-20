@@ -20,13 +20,16 @@ the surface is up.
 from __future__ import annotations
 
 import contextlib
+import logging
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
 import anyio
 from fastapi import FastAPI
+from snowline_plugin_sdk.logs import install_log_hygiene
 from snowline_plugin_sdk.registration import install_heartbeat_httpx_filter
+from snowline_plugin_sdk.startup import run_when_database_ready
 from snowline_plugin_sdk.replication import replication_delivery_loop
 from snowline_plugin_sdk.replication.admin import build_replication_router
 from snowline_plugin_sdk.replication.health import (
@@ -45,6 +48,8 @@ from snowline_memory.mcp_surface import build_main_surface, build_remote_surface
 # The ingest path is declared next to the manifest's replication block
 # (registration.py) so the advertised and served paths cannot drift.
 REPLICATION_INGEST_PATH = registration.INGEST_PATH
+
+log = logging.getLogger("snowline_memory.app")
 
 
 def _migrate_to_head() -> None:
@@ -80,6 +85,8 @@ def create_app(
     # Drop ONLY the heartbeat's per-beat `POST …/plugins` INFO line from the
     # httpx logger (idempotent; rationale lives with the filter in the SDK).
     install_heartbeat_httpx_filter()
+    # Bounded, timestamped logs without probe noise (issue #370).
+    install_log_hygiene()
     main_surface = build_main_surface()
     # The curated surface the public remote front reaches (`/remote/mcp`).
     remote_surface = build_remote_surface()
@@ -87,7 +94,9 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
         if getattr(app.state, "migrate_on_startup", True):
-            _migrate_to_head()
+            # Wait out a database outage instead of exiting into a launchd
+            # restart loop (issue #370).
+            await run_when_database_ready(_migrate_to_head, logger=log)
         # The FastMCP surface owns a session manager that must be entered for the
         # app lifespan (the monolith/governance pattern).
         async with contextlib.AsyncExitStack() as stack:
