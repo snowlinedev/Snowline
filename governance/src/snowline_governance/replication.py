@@ -64,6 +64,7 @@ import anyio
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from snowline_plugin_sdk.logs import FailureStreak
 
 from snowline_governance.contract import (
     CONTRACT_VERSION,
@@ -326,11 +327,15 @@ async def webhook_delivery_loop() -> None:
     if os.environ.get("SNOWLINE_WEBHOOK_DISABLED"):
         log.info("webhook delivery disabled via SNOWLINE_WEBHOOK_DISABLED")
         return
+    # One traceback per failure streak, then a line per repeat (issue #370).
+    streak = FailureStreak(log, "webhook delivery tick")
     while True:
         try:
             await anyio.to_thread.run_sync(_deliver_once)
-        except Exception:
-            log.exception("webhook delivery tick failed; loop continues")
+        except Exception as exc:
+            streak.failed(exc)
+        else:
+            streak.succeeded()
         await anyio.sleep(_interval_seconds())
 
 
