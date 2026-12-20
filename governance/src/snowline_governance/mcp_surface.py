@@ -84,8 +84,9 @@ _REMOTE_INSTRUCTIONS = """\
 Snowline GOVERNANCE, remote surface: the decision graph (`list_decisions`, \
 `applicable_decisions`, `get_decision`) and the artifact graph of governing \
 specs/plans/references (`applicable_artifacts`, `get_artifact`, \
-`governance_corpus_search`). For a large artifact, read `get_artifact_outline` \
-and then only the sections you need with `get_artifact_section`. \
+`governance_corpus_search`). A search hit on an artifact names its \
+best-matching `section`: read just that with `get_artifact_section`. For a \
+large artifact, read `get_artifact_outline` and then only the sections you need. \
 `applicable_*` walk the scope tree upward, halting at the first isolated \
 ancestor. The one write is `record_decision`, which only \
 ADDS a decision; superseding a decision or changing an artifact happens on the \
@@ -465,7 +466,7 @@ def _register_read_tools(
             _artifacts_for_path_sync, path, repo, limit
         )
 
-    def _governance_corpus_search_sync(query, scope, limit):
+    def _governance_corpus_search_sync(query, scope, limit, meta):
         scope_id = None
         scope_slug = None
         if scope is not None:
@@ -479,12 +480,15 @@ def _register_read_tools(
         with session_scope() as session:
             return search.corpus_search(
                 session, query, scope_id=scope_id, scope_slug=scope_slug,
-                limit=limit,
+                limit=limit, meta=meta,
             )
 
     @mcp.tool()
     async def governance_corpus_search(
-        query: str, scope: str | None = None, limit: int | None = None
+        query: str,
+        scope: str | None = None,
+        limit: int | None = None,
+        meta: dict | None = None,
     ) -> dict:
         """Full-text search over the REAL governance graph: the current version
         (title + body) of every live artifact, and the current decision leaves
@@ -494,10 +498,24 @@ def _register_read_tools(
         Superseded artifacts, non-current versions, and superseded decisions
         never match — a hit is always current content. Pass `scope` (resolved
         against the platform) to narrow: decisions to that exact scope,
-        artifacts to those governing it (edge or `governs_all`). Raises on a
-        blank query or unknown scope. Read-only."""
+        artifacts to those governing it (edge or `governs_all`).
+
+        Each artifact hit also carries `section`: the best-matching section of
+        that artifact (`id`, `heading`, `level`, `meta`, `snippet`, `rank`,
+        `matched_on`), plus `sections_matched`. `matched_on` is `text` when the
+        section's own text matches by itself, or `heading_path` when the match
+        needed the headings above it (e.g. "Vaelor voice" finding `Voice` under
+        `Vaelor`); words in a section's heading path count for more than words
+        in its body. Read it with `get_artifact_section(artifact_id,
+        section=<id>)` instead of fetching the whole artifact. `section` is null
+        when no single section matches even with its heading path; fall back to `get_artifact_outline`. `meta` filters by section
+        metadata, e.g. `{"status": "canon"}` or `{"pov": ["Mara", "Jun"]}`: an
+        artifact is then a hit only if a matching section passes the filter
+        (a section with no value for a key never passes). Decision hits ignore
+        `meta`. Raises on a blank query, unknown scope or malformed `meta`.
+        Read-only."""
         return await anyio.to_thread.run_sync(
-            _governance_corpus_search_sync, query, scope, limit
+            _governance_corpus_search_sync, query, scope, limit, meta
         )
 
     def _applicable_artifacts_sync(scope, limit):
