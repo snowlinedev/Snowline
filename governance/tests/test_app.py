@@ -67,6 +67,9 @@ def test_main_surface_exposes_the_decision_and_artifact_tools():
         "retire_artifact",
         "get_artifact",
         "get_artifact_version",
+        # section reads (artifact-sections.md §5) — shared read set.
+        "get_artifact_outline",
+        "get_artifact_section",
         "list_artifacts",
         "list_artifact_versions",
         "set_governs",

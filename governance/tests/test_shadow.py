@@ -83,6 +83,9 @@ _READ_REAL_GROUNDING = {
     "applicable_decisions",
     "get_artifact",
     "get_artifact_version",
+    # Section reads (artifact-sections.md §5) — pure reads, shared set.
+    "get_artifact_outline",
+    "get_artifact_section",
     "list_artifacts",
     "list_artifact_versions",
     "applicable_artifacts",

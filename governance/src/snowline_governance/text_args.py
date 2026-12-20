@@ -75,11 +75,24 @@ class TextSafeFuncMetadata(FuncMetadata):
     Everything else goes through FastMCP's own `pre_parse_json` unchanged."""
 
     _text_keys: frozenset[str] = PrivateAttr(default=frozenset())
+    _scalar_rejects: dict[str, tuple[type, ...]] = PrivateAttr(default_factory=dict)
 
     def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
         _reject_unknown(self, data)
         decodable = {k: v for k, v in data.items() if k not in self._text_keys}
-        return {**data, **super().pre_parse_json(decodable)}
+        parsed = super().pre_parse_json(decodable)
+        # A string param that also takes a container (`section: str |
+        # list[str]`) must not lose the string to a JSON scalar its
+        # annotation cannot hold: `"null"` decoding to None, or `"true"` to
+        # True, would only fail validation. Keep the text as sent instead.
+        for key, rejected in self._scalar_rejects.items():
+            if (
+                key in parsed
+                and isinstance(decodable.get(key), str)
+                and isinstance(parsed[key], rejected)
+            ):
+                parsed[key] = decodable[key]
+        return {**data, **parsed}
 
 
 def _text_keys(meta: FuncMetadata) -> frozenset[str]:
@@ -92,6 +105,39 @@ def _text_keys(meta: FuncMetadata) -> frozenset[str]:
     return frozenset(keys)
 
 
+def _members(annotation: Any) -> set[Any]:
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return _members(typing.get_args(annotation)[0])
+    if origin in (typing.Union, types.UnionType):
+        out: set[Any] = set()
+        for a in typing.get_args(annotation):
+            out |= _members(a)
+        return out
+    if annotation is None:
+        return {type(None)}
+    return {annotation}
+
+
+def _scalar_rejects(meta: FuncMetadata) -> dict[str, tuple[type, ...]]:
+    """For each non-text param that admits plain `str`: the JSON scalar types
+    (None, bool) its annotation does NOT admit. A decode to one of those is
+    reverted to the original string by `TextSafeFuncMetadata`."""
+    out: dict[str, tuple[type, ...]] = {}
+    for name, info in meta.arg_model.model_fields.items():
+        if is_text_only(info.annotation):
+            continue
+        members = _members(info.annotation)
+        if str not in members:
+            continue
+        rejected = tuple(t for t in (type(None), bool) if t not in members)
+        if rejected:
+            out[name] = rejected
+            if info.alias:
+                out[info.alias] = rejected
+    return out
+
+
 def install_text_safe_pre_parse(mcp: FastMCP) -> None:
     """Swap every registered tool's metadata for `TextSafeFuncMetadata`."""
     for tool in mcp._tool_manager.list_tools():
@@ -102,4 +148,5 @@ def install_text_safe_pre_parse(mcp: FastMCP) -> None:
             **{name: getattr(meta, name) for name in type(meta).model_fields}
         )
         safe._text_keys = _text_keys(meta)
+        safe._scalar_rejects = _scalar_rejects(meta)
         tool.fn_metadata = safe

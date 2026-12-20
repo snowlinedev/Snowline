@@ -8,7 +8,8 @@ Mirrors the frozen monolith's FastMCP registration pattern (`mcp_server.py`):
     `list_decisions`, `applicable_decisions`) + the artifact tools
     (`register_artifact`, `revise_artifact`, `resolve_artifact`,
     `supersede_artifact`, `get_artifact`, `get_artifact_version`,
-    `list_artifacts`, `list_artifact_versions`, `set_governs`, `set_maturity`,
+    `get_artifact_outline`, `get_artifact_section`, `list_artifacts`,
+    `list_artifact_versions`, `set_governs`, `set_maturity`,
     `applicable_artifacts`).
 
   - `build_shadow_surface` — the SPECULATION surface, mounted at `/shadow/mcp`.
@@ -83,8 +84,10 @@ _REMOTE_INSTRUCTIONS = """\
 Snowline GOVERNANCE, remote surface: the decision graph (`list_decisions`, \
 `applicable_decisions`, `get_decision`) and the artifact graph of governing \
 specs/plans/references (`applicable_artifacts`, `get_artifact`, \
-`governance_corpus_search`). `applicable_*` walk the scope tree upward, halting \
-at the first isolated ancestor. The one write is `record_decision`, which only \
+`governance_corpus_search`). For a large artifact, read `get_artifact_outline` \
+and then only the sections you need with `get_artifact_section`. \
+`applicable_*` walk the scope tree upward, halting at the first isolated \
+ancestor. The one write is `record_decision`, which only \
 ADDS a decision; superseding a decision or changing an artifact happens on the \
 tailnet `main` surface.\
 """
@@ -110,8 +113,10 @@ def _register_read_tools(
 ) -> None:
     """Register the READ-REAL governance tools on `mcp` — the decision reads
     (`get_decision`, `list_decisions`, `applicable_decisions`) + the artifact
-    reads (`get_artifact`, `get_artifact_version`, `list_artifacts`,
-    `list_artifact_versions`, `applicable_artifacts`) + the real-graph
+    reads (`get_artifact`, `get_artifact_version`, `get_artifact_outline`,
+    `get_artifact_section`, `list_artifacts`, `list_artifact_versions`,
+    `applicable_artifacts`, `artifacts_for_path`, `unreconciled_decisions`)
+    + the real-graph
     `governance_corpus_search` (#170). Shared by
     BOTH the `main` surface (its read half) and the `shadow` surface (its
     read-real grounding half), so the two surfaces register the SAME handlers —
@@ -225,7 +230,13 @@ def _register_read_tools(
         carries its milestone `bucket`, and `competing_leaves` surfaces genuine
         competition. Pass `milestone=REF` to read the version valid FOR a
         milestone (the leaf of the subgraph stamped with it, alias-set matched);
-        no stamped version falls back to the canonical version."""
+        no stamped version falls back to the canonical version.
+
+        Large documents: the full body can be too long to receive in one
+        response. Every version row carries `body_chars` and `section_count`;
+        call with `include_body=False` first, and when the body is large, read
+        `get_artifact_outline` and then only the sections you need with
+        `get_artifact_section`."""
         return await anyio.to_thread.run_sync(
             _get_artifact_sync, artifact_id, include_body, milestone
         )
@@ -243,6 +254,115 @@ def _register_read_tools(
         Read-only; errors when the version doesn't belong to the artifact."""
         return await anyio.to_thread.run_sync(
             _get_artifact_version_sync, artifact_id, version_id
+        )
+
+    def _get_artifact_outline_sync(artifact_id, version_id, max_level, meta):
+        with session_scope() as session:
+            return artifacts.get_artifact_outline(
+                session,
+                artifact_id,
+                version_id=version_id,
+                max_level=max_level,
+                meta=meta,
+                milestone_client=milestone_client,
+            )
+
+    @mcp.tool()
+    async def get_artifact_outline(
+        artifact_id: str,
+        version_id: str | None = None,
+        max_level: int | None = None,
+        meta: dict[str, str | list[str]] | None = None,
+    ) -> dict:
+        """List the sections of an artifact version, without their text. Use it
+        before reading a large document: it shows what the document contains
+        and how big each part is, so you can read only the parts you need with
+        `get_artifact_section`.
+
+        A section is a markdown heading and the text under it, up to the next
+        heading. Each row has `id` (a path of heading slugs, e.g.
+        `compendium/lysara/six-months-later`; pass it to
+        `get_artifact_section`), `heading`, `level` (1-6; 0 for `_preamble`,
+        the text before the first heading), `parent_id`, `chars` (its own
+        text), `subtree_chars` (its own text plus all subsections),
+        `children`, and `meta` (its metadata, inherited from parent sections,
+        from a `<!-- snowline: key=value -->` line under the heading; omitted
+        when empty). `meta_errors` lists malformed metadata, if any.
+
+        `version_id` omitted reads the version `get_artifact` serves as
+        `current_version`; pass one to read a competing or superseded version
+        (it must belong to this artifact). `max_level=2` keeps only levels 1-2
+        (their `subtree_chars` still count what is hidden). `meta` keeps only
+        sections whose metadata matches every key given, e.g.
+        `{"reveal": "first-half"}` or `{"status": ["canon", "draft"]}`; a
+        section without that key never matches. `sections_total` counts all
+        sections; `sections_returned` is added when a filter applied. A version
+        with no captured content returns `has_snapshot: false` and no sections.
+        Read-only."""
+        return await anyio.to_thread.run_sync(
+            _get_artifact_outline_sync, artifact_id, version_id, max_level, meta
+        )
+
+    def _get_artifact_section_sync(
+        artifact_id, section, version_id, include_subsections, meta, max_chars
+    ):
+        with session_scope() as session:
+            return artifacts.get_artifact_section(
+                session,
+                artifact_id,
+                section,
+                version_id=version_id,
+                include_subsections=include_subsections,
+                meta=meta,
+                max_chars=max_chars,
+                milestone_client=milestone_client,
+            )
+
+    @mcp.tool()
+    async def get_artifact_section(
+        artifact_id: str,
+        section: str | list[str],
+        version_id: str | None = None,
+        include_subsections: bool = True,
+        meta: dict[str, str | list[str]] | None = None,
+        max_chars: int | None = None,
+    ) -> dict:
+        """Read the text of one or more sections of an artifact version. Get the
+        section ids from `get_artifact_outline` first.
+
+        `section` is one id or a list of ids. An id is the full path from the
+        outline, or its last segments when those are unique
+        (`six-months-later` if it occurs once, otherwise
+        `lysara/six-months-later`). Matching ignores case. If any id matches
+        no section or more than one, the call fails, names the id and lists
+        the candidates; nothing is returned for the others.
+
+        With `include_subsections=True` (default) each section comes back with
+        all its subsections, as separate rows in document order; with `False`
+        only the named sections' own text. Each row has `id`, `heading`,
+        `level`, `parent_id`, `meta` (inherited metadata), `body` (the exact
+        text, heading line included) and `chars`.
+
+        Output is limited to `max_chars` (default 40,000, at most 120,000).
+        Rows are never cut: when the next row would not fit, the response has
+        `truncated: true` and `remaining` (the ids not returned, in order). To
+        continue, call again with `section=remaining` and
+        `include_subsections=False`. A single row larger than the limit is
+        returned whole with `over_budget: true`.
+
+        `meta` drops rows whose metadata does not match every key given (a row
+        without the key is dropped), e.g. `{"reveal": "first-half"}`. A section
+        you named that the filter dropped is listed in `filtered_out`, so "not
+        allowed" is distinguishable from "not found". `version_id` works as in
+        `get_artifact_outline`. Read-only."""
+        return await anyio.to_thread.run_sync(
+            _get_artifact_section_sync,
+            artifact_id,
+            section,
+            version_id,
+            include_subsections,
+            meta,
+            max_chars,
         )
 
     def _list_artifacts_sync(governs, limit, include_superseded):

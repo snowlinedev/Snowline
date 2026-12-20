@@ -1325,3 +1325,283 @@ def test_titles_ride_the_batched_applicable_read(db_session, stub_scope_client):
     stub = stub_scope_client(tree={"acme": None, "acme/widget": "acme"})
     out = artifacts.applicable_artifacts(db_session, "acme/widget", stub)
     assert {a["title"] for a in out["artifacts"]} == {"Widget spec", "Conventions"}
+
+
+# --- section reads (artifact-sections.md §5) ----------------------------------
+
+_SECTIONED = """\
+intro before any heading
+
+# Compendium
+
+## Lysara
+<!-- snowline: reveal=second-half status=canon -->
+
+Lysara body.
+
+### Six months later
+
+Lysara later.
+
+### Secrets
+<!-- snowline: reveal=finale bad -->
+
+The twist.
+
+## Garrick
+
+### Six months later
+
+Garrick later.
+"""
+
+
+def test_version_rows_carry_body_chars_and_section_count(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    cur = art["current_version"]
+    assert cur["body_chars"] == len(_SECTIONED)
+    assert cur["section_count"] == 7  # preamble + 6 headings
+    lean = artifacts.get_artifact(db_session, art["id"], include_body=False)
+    assert lean["current_version"]["section_count"] == 7
+    assert lean["leaves"][0]["body_chars"] == len(_SECTIONED)
+    ver = artifacts.get_artifact_version(
+        db_session, art["id"], cur["id"]
+    )
+    assert ver["section_count"] == 7
+
+
+def test_version_rows_without_snapshot_have_null_size(db_session):
+    art = _git_reference(
+        db_session, repo="acme/docs", path="TONE.md", governs_slug="acme"
+    )
+    got = artifacts.get_artifact(db_session, str(art.id), include_body=False)
+    assert got["current_version"]["body_chars"] is None
+    assert got["current_version"]["section_count"] is None
+
+
+def test_outline_current_version_shape(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    o = artifacts.get_artifact_outline(db_session, art["id"])
+    assert o["artifact_id"] == art["id"]
+    assert o["version_id"] == art["current_version"]["id"]
+    assert o["title"] == "Compendium"
+    assert o["is_current"] is True
+    assert o["has_snapshot"] is True
+    assert o["body_chars"] == len(_SECTIONED)
+    assert o["sections_total"] == 7
+    assert "sections_returned" not in o
+    rows = {r["id"]: r for r in o["sections"]}
+    assert "body" not in rows["compendium"]
+    assert rows["_preamble"]["level"] == 0
+    assert rows["compendium"]["children"] == 2
+    assert rows["compendium"]["subtree_chars"] == len(_SECTIONED) - rows["_preamble"]["chars"]
+    assert "meta" not in rows["compendium"]
+    assert rows["compendium/lysara/six-months-later"]["meta"] == {
+        "reveal": "second-half", "status": "canon",
+    }
+    assert rows["compendium/lysara/secrets"]["meta"]["reveal"] == "finale"
+    assert rows["compendium/lysara/secrets"]["meta_errors"]
+    assert rows["compendium/garrick/six-months-later"]["parent_id"] == "compendium/garrick"
+
+
+def test_outline_max_level_and_meta_filters(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    o = artifacts.get_artifact_outline(db_session, art["id"], max_level=2)
+    assert [r["id"] for r in o["sections"]] == [
+        "_preamble", "compendium", "compendium/lysara", "compendium/garrick",
+    ]
+    assert o["sections_total"] == 7 and o["sections_returned"] == 4
+    lys = next(r for r in o["sections"] if r["id"] == "compendium/lysara")
+    assert lys["subtree_chars"] > lys["chars"]  # hidden children still counted
+
+    o = artifacts.get_artifact_outline(
+        db_session, art["id"], meta={"reveal": "second-half"}
+    )
+    assert [r["id"] for r in o["sections"]] == [
+        "compendium/lysara", "compendium/lysara/six-months-later",
+    ]
+    assert o["sections_returned"] == 2
+    with pytest.raises(ValueError):
+        artifacts.get_artifact_outline(db_session, art["id"], max_level=7)
+
+
+def test_outline_and_section_read_named_superseded_version(db_session):
+    art = artifacts.register_artifact(db_session, body="# Old\n\nold text\n")
+    v1 = art["current_version"]["id"]
+    artifacts.revise_artifact(
+        db_session, art["id"], relation="refines", body_snapshot="# New\n"
+    )
+    cur = artifacts.get_artifact_outline(db_session, art["id"])
+    assert [r["id"] for r in cur["sections"]] == ["new"]
+    old = artifacts.get_artifact_outline(db_session, art["id"], version_id=v1)
+    assert old["version_id"] == v1 and old["is_current"] is False
+    assert [r["id"] for r in old["sections"]] == ["old"]
+    sec = artifacts.get_artifact_section(db_session, art["id"], "old", version_id=v1)
+    assert sec["sections"][0]["body"] == "# Old\n\nold text\n"
+    assert sec["is_current"] is False
+
+
+def test_section_reads_refuse_a_version_of_another_artifact(db_session):
+    a = artifacts.register_artifact(db_session, body="# A\n")
+    b = artifacts.register_artifact(db_session, body="# B\n")
+    other = b["current_version"]["id"]
+    with pytest.raises(ValueError, match="not a version of this artifact"):
+        artifacts.get_artifact_outline(db_session, a["id"], version_id=other)
+    with pytest.raises(ValueError, match="not a version of this artifact"):
+        artifacts.get_artifact_section(db_session, a["id"], "b", version_id=other)
+    with pytest.raises(ValueError, match="not a version id"):
+        artifacts.get_artifact_outline(db_session, a["id"], version_id="nope")
+    with pytest.raises(artifacts.ArtifactNotFoundError):
+        artifacts.get_artifact_outline(db_session, str(uuid.uuid4()))
+
+
+def test_outline_without_snapshot_is_empty_not_an_error(db_session):
+    art = _git_reference(
+        db_session, repo="acme/docs", path="TONE.md", governs_slug="acme"
+    )
+    o = artifacts.get_artifact_outline(db_session, str(art.id))
+    assert o["has_snapshot"] is False and o["sections"] == []
+    assert o["body_chars"] is None and o["sections_total"] == 0
+    with pytest.raises(ValueError, match="no captured content"):
+        artifacts.get_artifact_section(db_session, str(art.id), "x")
+
+
+def test_section_reads_default_to_the_canonical_version(
+    db_session, stub_milestone_client
+):
+    """With a milestone client, version_id omitted reads the version
+    get_artifact serves (a pending planned-stamped v2 is not it)."""
+    mc = stub_milestone_client({"org/repo/v1": "active", "org/repo/v2": "planned"})
+    art = artifacts.register_artifact(
+        db_session, body="# V1 doc\n", governs="org/repo",
+        resolved_scopes=_resolved("org/repo"), milestone="v1",
+        milestone_client=mc,
+    )
+    v2 = artifacts.revise_artifact(
+        db_session, art["id"], relation="refines", body_snapshot="# V2 doc\n",
+        milestone="v2", milestone_client=mc,
+    )
+    served = artifacts.get_artifact(db_session, art["id"], milestone_client=mc)
+    o = artifacts.get_artifact_outline(db_session, art["id"], milestone_client=mc)
+    assert o["version_id"] == served["current_version"]["id"]
+    assert [r["id"] for r in o["sections"]] == ["v1-doc"]
+    s = artifacts.get_artifact_section(
+        db_session, art["id"], "v1-doc", milestone_client=mc
+    )
+    assert s["version_id"] == served["current_version"]["id"]
+    # The pending leaf is readable by name and is not current.
+    pending = v2["leaves"][0]["id"]
+    o2 = artifacts.get_artifact_outline(
+        db_session, art["id"], version_id=pending, milestone_client=mc
+    )
+    assert o2["is_current"] is False
+    assert [r["id"] for r in o2["sections"]] == ["v2-doc"]
+
+
+def test_section_read_subtree_own_text_and_dedupe(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    aid = art["id"]
+    r = artifacts.get_artifact_section(db_session, aid, "lysara")
+    assert [s["id"] for s in r["sections"]] == [
+        "compendium/lysara",
+        "compendium/lysara/six-months-later",
+        "compendium/lysara/secrets",
+    ]
+    assert r["truncated"] is False and "remaining" not in r
+    assert r["chars_returned"] == sum(s["chars"] for s in r["sections"])
+    assert r["sections"][1]["meta"] == {"reveal": "second-half", "status": "canon"}
+
+    own = artifacts.get_artifact_section(
+        db_session, aid, "lysara", include_subsections=False
+    )
+    assert [s["id"] for s in own["sections"]] == ["compendium/lysara"]
+    assert own["sections"][0]["body"].startswith("## Lysara\n")
+
+    # Overlapping requests: de-duplicated, document order.
+    both = artifacts.get_artifact_section(
+        db_session, aid, ["secrets", "compendium/lysara", "garrick"]
+    )
+    assert [s["id"] for s in both["sections"]] == [
+        "compendium/lysara",
+        "compendium/lysara/six-months-later",
+        "compendium/lysara/secrets",
+        "compendium/garrick",
+        "compendium/garrick/six-months-later",
+    ]
+
+    # Every section by id, own text only, reproduces the body.
+    ids = [x["id"] for x in artifacts.get_artifact_outline(db_session, aid)["sections"]]
+    whole = artifacts.get_artifact_section(
+        db_session, aid, ids, include_subsections=False
+    )
+    assert "".join(s["body"] for s in whole["sections"]) == _SECTIONED
+
+
+def test_section_read_meta_filter_and_filtered_out(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    r = artifacts.get_artifact_section(
+        db_session, art["id"], ["lysara", "garrick"], meta={"reveal": "second-half"}
+    )
+    assert [s["id"] for s in r["sections"]] == [
+        "compendium/lysara", "compendium/lysara/six-months-later",
+    ]
+    assert r["filtered_out"] == ["compendium/garrick"]
+
+
+def test_section_read_ambiguous_or_unknown_fails_whole_call(db_session):
+    art = artifacts.register_artifact(db_session, body=_SECTIONED)
+    with pytest.raises(ValueError, match="ambiguous") as exc:
+        artifacts.get_artifact_section(
+            db_session, art["id"], ["lysara", "six-months-later"]
+        )
+    assert "compendium/garrick/six-months-later" in str(exc.value)
+    with pytest.raises(ValueError, match="no section 'nope'"):
+        artifacts.get_artifact_section(db_session, art["id"], ["lysara", "nope"])
+    with pytest.raises(ValueError):
+        artifacts.get_artifact_section(db_session, art["id"], [])
+
+
+def test_section_read_budget_continuation_loses_and_repeats_nothing(db_session):
+    body = "# Doc\n" + "".join(
+        f"## Part {i}\n" + ("x" * 90) + "\n" for i in range(10)
+    )
+    art = artifacts.register_artifact(db_session, body=body)
+    aid = art["id"]
+    first = artifacts.get_artifact_section(db_session, aid, "doc", max_chars=350)
+    assert first["truncated"] is True
+    assert first["chars_returned"] <= 350
+    seen = [s["id"] for s in first["sections"]]
+    text = "".join(s["body"] for s in first["sections"])
+    pending = first["remaining"]
+    while pending:
+        nxt = artifacts.get_artifact_section(
+            db_session, aid, pending, include_subsections=False, max_chars=350
+        )
+        seen += [s["id"] for s in nxt["sections"]]
+        text += "".join(s["body"] for s in nxt["sections"])
+        pending = nxt.get("remaining", [])
+    assert len(seen) == len(set(seen)) == 11
+    assert text == body
+
+
+def test_section_read_single_over_budget_row_returned_whole(db_session):
+    body = "# Big\n" + "y" * 500 + "\n# Small\n"
+    art = artifacts.register_artifact(db_session, body=body)
+    r = artifacts.get_artifact_section(
+        db_session, art["id"], ["big", "small"], max_chars=100
+    )
+    assert [s["id"] for s in r["sections"]] == ["big"]
+    assert r["over_budget"] is True
+    assert r["truncated"] is True and r["remaining"] == ["small"]
+
+
+def test_section_read_max_chars_default_cap_and_validation(db_session):
+    art = artifacts.register_artifact(db_session, body="# A\n")
+    assert artifacts.get_artifact_section(db_session, art["id"], "a")["max_chars"] == 40_000
+    capped = artifacts.get_artifact_section(
+        db_session, art["id"], "a", max_chars=10_000_000
+    )
+    assert capped["max_chars"] == 120_000
+    for bad in (0, -5, "10"):
+        with pytest.raises(ValueError):
+            artifacts.get_artifact_section(db_session, art["id"], "a", max_chars=bad)

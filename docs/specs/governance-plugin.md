@@ -135,6 +135,16 @@ Carried over unchanged in shape (a lift, per the develop-in-public carve), minus
   artifacts cite a code path in their `code_refs` (exact-or-directory-prefix
   matching in both directions, optional repo narrowing) — one call replacing a
   grep-and-read pass when editing code.
+  `get_artifact_outline` and `get_artifact_section` (#371,
+  `artifact-sections.md`) read a large body in parts: the outline lists a
+  version's sections (heading-path ids, sizes, effective `snowline:`
+  metadata) without text; the section read returns chosen sections whole,
+  within a char budget, with a `remaining` list to continue. Both default to
+  the version `get_artifact` serves, take `version_id` for any other version
+  of the same artifact, and filter on section metadata (`meta`, fail closed).
+  They are on the shared read set (main, shadow and remote). Every version row
+  carries `body_chars` and `section_count` (both null without a snapshot), so
+  a lean `get_artifact(include_body=False)` shows when to use them.
 - **Scope reads:** delegated to / proxied from the platform scope surface (a
   reader needs the tree to make sense of inheritance).
 

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 import anyio
 import pytest
 
@@ -87,3 +89,57 @@ def test_remote_record_refuses_unknown_scope_empty_and_oversize(
     _call(surface, scope="acme/widget", decision="d" * REMOTE_DECISION_MAX)
     db_session.expire_all()
     assert db_session.query(decisions.Decision).count() == 1
+
+
+# --- section reads on the remote surface (artifact-sections.md §5) -----------
+
+_BODY = "# Doc\n\n## Null\n\nnull text\n\n## Part\n<!-- snowline: reveal=early -->\n\npart text\n"
+
+
+def _read(surface, tool, **args):
+    """Call a read tool and return its structured dict result."""
+    out = anyio.run(surface.call_tool, tool, args)
+    if isinstance(out, tuple):
+        return out[1].get("result", out[1])
+    return json.loads(out[0].text)
+
+
+def test_section_reads_are_on_the_remote_surface(stub_scope_client):
+    names = _names(build_remote_surface(scope_client=stub_scope_client(TREE)))
+    assert {"get_artifact_outline", "get_artifact_section"} <= names
+    assert "`get_artifact_outline`" in _REMOTE_INSTRUCTIONS
+
+
+def test_remote_outline_and_section_read_end_to_end(
+    db_session, stub_scope_client, stub_milestone_client
+):
+    from snowline_governance import artifacts
+
+    art = artifacts.register_artifact(db_session, body=_BODY)
+    db_session.commit()
+    surface = build_remote_surface(
+        scope_client=stub_scope_client(TREE),
+        milestone_client=stub_milestone_client({}),
+    )
+    o = _read(surface, "get_artifact_outline", artifact_id=art["id"])
+    assert [r["id"] for r in o["sections"]] == ["doc", "doc/null", "doc/part"]
+    assert o["version_id"] == art["current_version"]["id"]
+
+    # A reference that reads as JSON `null` reaches the service as text.
+    s = _read(surface, "get_artifact_section", artifact_id=art["id"], section="null")
+    assert [r["id"] for r in s["sections"]] == ["doc/null"]
+
+    # A list sent as a JSON string, and a meta object sent as a JSON string.
+    s = _read(
+        surface, "get_artifact_section", artifact_id=art["id"],
+        section='["doc"]', meta='{"reveal": "early"}',
+    )
+    assert [r["id"] for r in s["sections"]] == ["doc/part"]
+    assert s["filtered_out"] == ["doc"]
+
+    with pytest.raises(Exception, match="unknown parameter"):
+        _read(surface, "get_artifact_section", artifact_id=art["id"],
+              section="doc", sections="doc")
+    with pytest.raises(Exception, match="ambiguous|no section"):
+        _read(surface, "get_artifact_section", artifact_id=art["id"],
+              section="missing")

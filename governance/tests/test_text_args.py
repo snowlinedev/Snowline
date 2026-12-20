@@ -134,6 +134,55 @@ def test_container_params_still_accept_a_json_encoded_string():
     assert parsed["governs"] == ["acme/a", "acme/b"]
 
 
+@pytest.mark.parametrize("surface", ["main", "shadow"])
+@pytest.mark.parametrize(
+    "sent, expected",
+    [
+        # Section refs that happen to read as JSON scalars stay text: a
+        # heading "Null", "True" or "2024" slugs to exactly these.
+        ("null", "null"),
+        ("true", "true"),
+        ("false", "false"),
+        ("2024", "2024"),
+        ("1.5", "1.5"),
+        ("six-months-later", "six-months-later"),
+        # A list sent as a JSON string is still decoded to a list.
+        ('["a/b", "c"]', ["a/b", "c"]),
+        (["a/b", "c"], ["a/b", "c"]),
+    ],
+)
+def test_section_param_keeps_scalar_text_and_decodes_lists(surface, sent, expected):
+    meta = _surfaces()[surface]._tool_manager.get_tool(
+        "get_artifact_section"
+    ).fn_metadata
+    args = meta.arg_model.model_validate(
+        meta.pre_parse_json({"artifact_id": "a1", "section": sent})
+    )
+    assert args.section == expected
+
+
+def test_meta_param_accepts_an_object_or_its_json_string():
+    meta = _surfaces()["main"]._tool_manager.get_tool(
+        "get_artifact_outline"
+    ).fn_metadata
+    for sent in ({"reveal": ["a", "b"]}, '{"reveal": ["a", "b"]}'):
+        args = meta.arg_model.model_validate(
+            meta.pre_parse_json({"artifact_id": "a1", "meta": sent})
+        )
+        assert args.meta == {"reveal": ["a", "b"]}
+    args = meta.arg_model.model_validate(
+        meta.pre_parse_json({"artifact_id": "a1", "meta": "null"})
+    )
+    assert args.meta is None
+
+
+def test_governs_null_behaviour_is_unchanged():
+    """`governs` admits None, so a JSON `null` string still decodes to None
+    (the scalar-text guard only covers params that cannot hold the scalar)."""
+    meta = _surfaces()["main"]._tool_manager.get_tool("set_governs").fn_metadata
+    assert meta.pre_parse_json({"governs": "null"})["governs"] is None
+
+
 class _Color(enum.Enum):
     RED = "red"
 
