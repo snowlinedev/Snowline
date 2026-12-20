@@ -49,6 +49,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from snowline_plugin_sdk.logs import FailureStreak
 from snowline_plugin_sdk.replication import ingest as _ingest
 from snowline_plugin_sdk.replication.health import (
     DELIVERY_HEALTH,
@@ -1136,6 +1137,7 @@ async def replication_delivery_loop(
         if n:
             log.info("replication delivery: delivered=%d", n)
 
+    streak = FailureStreak(log, "replication delivery tick")
     while True:
         try:
             await anyio.to_thread.run_sync(_tick)
@@ -1143,7 +1145,9 @@ async def replication_delivery_loop(
             # Recorded for /health (issue #241): >= 3 consecutive raising
             # ticks degrade the plugin instead of only filling the log.
             DELIVERY_HEALTH.record_tick(_utcnow(), exc)
-            log.exception("replication delivery tick failed; loop continues")
+            # One traceback per streak, then a line per repeat (issue #370).
+            streak.failed(exc)
         else:
             DELIVERY_HEALTH.record_tick(_utcnow())
+            streak.succeeded()
         await anyio.sleep(_interval_seconds())

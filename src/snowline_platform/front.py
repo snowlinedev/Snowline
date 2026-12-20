@@ -96,6 +96,7 @@ from snowline_platform.http_proxy import (
     upstream_url,
 )
 from snowline_platform.ui_api import read_capped_body
+from snowline_plugin_sdk.logs import install_log_hygiene
 
 log = logging.getLogger("snowline_platform.front")
 
@@ -617,6 +618,7 @@ def create_app() -> Starlette:
     """uvicorn factory (`uvicorn --factory snowline_platform.front:create_app`)
     — the launchd plist's entry point; config from the environment."""
     _configure_logging()
+    install_log_hygiene()
     return build_app(FrontConfig.from_env())
 
 

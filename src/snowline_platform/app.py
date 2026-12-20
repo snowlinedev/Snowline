@@ -57,7 +57,9 @@ from snowline_platform.registry_state import (
     read_registered,
 )
 from snowline_platform.trust import CidrTrustProvider, TrustResolver
+from snowline_plugin_sdk.logs import install_log_hygiene
 from snowline_plugin_sdk.replication import replication_delivery_loop
+from snowline_plugin_sdk.startup import run_when_database_ready
 from snowline_plugin_sdk.replication.health import (
     apply_to_health,
     replication_health_from_scope,
@@ -138,7 +140,9 @@ async def _startup_grace_lifespan(app: FastAPI):
 async def _lifespan(app: FastAPI):
     try:
         if getattr(app.state, "migrate_on_startup", True):
-            _migrate_to_head()
+            # Wait out a database outage instead of exiting into a launchd
+            # restart loop (issue #370).
+            await run_when_database_ready(_migrate_to_head, logger=log)
             sweep_stale_milestone_flags()
         # Enter every aggregated MCP surface's streamable-HTTP session manager for
         # the app lifespan (the gateway, gateway.md §2). The surfaces are mounted
@@ -272,6 +276,8 @@ def create_app(
     `StartupGrace` on surface `tools/list`. None (the test-friendly default)
     disables both; the production singleton passes
     `config.registry_state_file()`."""
+    # Bounded, timestamped logs without probe noise (issue #370).
+    install_log_hygiene()
     app = FastAPI(title="Snowline Platform", lifespan=_lifespan)
     app.state.registry = registry or PluginRegistry()
     # Read who was registered BEFORE this boot, then keep the file current —
