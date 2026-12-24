@@ -118,6 +118,34 @@ export const FIXTURES: Record<string, unknown> = {
                 kind: "table",
                 data: "/ui-api/pages/sections-absent",
               },
+              // ui-shell.md §4.2 `document` with the optional append-only
+              // `notes` list (the pm work-item page shape): one with notes and
+              // a `notes_total` above what is shown, one WITHOUT the field (a
+              // plugin that predates it), one with a malformed note.
+              {
+                id: "item-notes",
+                route: "/item-notes",
+                title: "Item with notes",
+                nav: false,
+                kind: "document",
+                data: "/ui-api/pages/item-notes",
+              },
+              {
+                id: "item-no-notes",
+                route: "/item-no-notes",
+                title: "Item without notes",
+                nav: false,
+                kind: "document",
+                data: "/ui-api/pages/item-no-notes",
+              },
+              {
+                id: "item-bad-notes",
+                route: "/item-bad-notes",
+                title: "Item with a bad note",
+                nav: false,
+                kind: "document",
+                data: "/ui-api/pages/item-bad-notes",
+              },
               {
                 id: "shadow-branch",
                 route: "/shadow/{branch}",
@@ -284,6 +312,31 @@ export const FIXTURES: Record<string, unknown> = {
   "/ui-api/governance/pages/sections-absent": {
     columns: [{ key: "branch", label: "Branch" }],
     rows: [{ cells: { branch: "main-plan-x" } }],
+  },
+  "/ui-api/governance/pages/item-notes": {
+    title: "Ship the widget",
+    markdown: "The original body.",
+    meta: "acme/widget · done",
+    notes: [
+      {
+        id: "n1",
+        author: "session-7",
+        at: "2026-12-20T10:00:00+00:00",
+        body: "Delivered in #12.\n  - validated on device\n# not a heading",
+      },
+      { id: "n2", author: null, at: "2026-12-21T09:30:00+00:00", body: "<b>not html</b>" },
+    ],
+    notes_total: 3,
+  },
+  "/ui-api/governance/pages/item-no-notes": {
+    title: "Ship the widget",
+    markdown: "The original body.",
+    meta: "acme/widget · done",
+  },
+  "/ui-api/governance/pages/item-bad-notes": {
+    title: "Ship the widget",
+    markdown: "The original body.",
+    notes: [{ author: "x", at: "2026-12-20T10:00:00+00:00" }],
   },
   "/ui-api/governance/pages/branches": {
     columns: [
