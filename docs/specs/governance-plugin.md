@@ -161,6 +161,45 @@ Carried over unchanged in shape (a lift, per the develop-in-public carve), minus
   `supersede_decision`, the artifact writes). This absence IS the isolation
   guarantee — a speculation session physically cannot mutate the real graph.
 
+### `remote` surface (the public door)
+Reached from outside through the authenticated remote front
+(`ops/remote-front`), mounted at `/remote/mcp` (decision `e89078da`).
+- **Reads:** the shared read set above.
+- **One write:** `record_decision(scope, decision, rationale?, supersedes?)`,
+  size-capped (`decision` ≤ 4,000 chars, `rationale` ≤ 8,000), rationale
+  marked as recorded remotely, and recorded UNCONFIRMED (a
+  `remote_decision_reviews` row) until the owner confirms or rejects it from
+  `main` (`list_unconfirmed_remote_decisions`, `confirm_remote_decision`,
+  `reject_remote_decision`; main only).
+- **`supersedes`** (#373, decision `5331f8af`: a remote session has the same
+  authority as a typed one, and a remote supersede takes effect when
+  recorded): the full id of an earlier decision this one replaces. Same
+  supersession and replication events as `supersede_decision`. Checked at
+  record time, and refused with the reason while storing nothing, when the id
+  is not a full UUID (short prefixes are not resolved, as on `main`), no
+  decision has it, it is on another scope (supersession is within one scope:
+  name the other decision in the rationale instead), the owner rejected it, or
+  it is no longer current (something un-rejected already supersedes it; the
+  refusal names the newer decision). The checks, the new row, the link, the
+  review row and their outbox events are one transaction; the prior row is
+  locked `FOR UPDATE` before the leaf check, so of two racing remote
+  supersedes of one prior exactly one lands and the other is refused as
+  already superseded. (`main`'s `supersede_decision` takes no lock and keeps
+  allowing a branch.)
+- **Result:** the usual write echo plus `replaced` (id, one-line summary,
+  recorded date of the replaced decision, or null) and `nearby`: up to 5
+  current decisions on the same exact scope that best full-text match the new
+  decision (id, summary, recorded date, `unconfirmed_remote` when set),
+  excluding the new decision and what it replaced. `nearby` is read after the
+  write commits; if that search fails the write still stands and the result
+  carries `nearby_error`.
+- **Rejecting a superseding remote decision** makes the prior current again:
+  a rejected remote decision never counts as a superseder in any read (leaf
+  filter, `superseded_by`, search), and the prior can be superseded anew. The
+  rejected decision keeps its `supersedes` link for audit, served by id.
+- **Absent by construction:** `supersede_decision`, `mark_decisions_compatible`,
+  every artifact write, the shadow writes and the owner-review tools.
+
 ## 6. Behaviors (the functional contract)
 
 1. **Ancestor-inherited applicability** (`applicable_decisions`, decision

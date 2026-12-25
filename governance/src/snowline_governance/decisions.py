@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from snowline_governance import branching, concurrence, replication, replication_stream
@@ -61,6 +61,13 @@ class DecisionScopeMismatchError(Exception):
 class RemoteReviewError(Exception):
     """A confirm/reject named a decision with no remote review, or one already
     reviewed the other way."""
+
+
+class SupersedeRefusedError(ValueError):
+    """A remote `record_decision(supersedes=...)` named a prior that cannot be
+    superseded (bad id, missing, not current, other scope). Raised BEFORE
+    anything is written, and the surrounding transaction rolls back, so
+    nothing is stored. The message says why and what to do instead."""
 
 
 # --- remote-write review (work item 4a5c16d8) --------------------------------
@@ -149,6 +156,22 @@ def rejected_ids_subquery():
     a read IN SQL, so limits and totals stay honest."""
     return select(RemoteDecisionReview.decision_id).where(
         RemoteDecisionReview.state == REVIEW_REJECTED
+    )
+
+
+def current_leaf_filter(scope_filter):
+    """The decision LEAF filter that ignores rejected remote superseders: a
+    decision is current when nothing supersedes it, or when everything that
+    supersedes it is a remote decision the owner rejected (#373). So rejecting
+    a remote decision that superseded another restores the prior as the
+    current leaf, instead of leaving the chain with no current decision.
+
+    `scope_filter` constrains the superseder sub-select exactly as in
+    `branching.leaf_filter` (supersession is intra-scope)."""
+    return branching.leaf_filter(
+        Decision.id,
+        Decision.supersedes_id,
+        and_(scope_filter, Decision.id.not_in(rejected_ids_subquery())),
     )
 
 
@@ -353,13 +376,7 @@ def _leaves_for_one_scope(
         .limit(limit)
     )
     if not include_superseded:
-        stmt = stmt.where(
-            branching.leaf_filter(
-                Decision.id,
-                Decision.supersedes_id,
-                Decision.scope_id == sid,
-            )
-        )
+        stmt = stmt.where(current_leaf_filter(Decision.scope_id == sid))
     return list(session.scalars(stmt))
 
 
@@ -396,13 +413,7 @@ def _leaves_for_scopes(
         .order_by(Decision.recorded_at.desc(), Decision.id.desc())
     )
     if not include_superseded:
-        stmt = stmt.where(
-            branching.leaf_filter(
-                Decision.id,
-                Decision.supersedes_id,
-                Decision.scope_id.in_(scope_ids),
-            )
-        )
+        stmt = stmt.where(current_leaf_filter(Decision.scope_id.in_(scope_ids)))
     for d in session.scalars(stmt):
         bucket = by_scope.get(d.scope_id)
         if bucket is None:  # defensive; every chain id is pre-seeded above
@@ -472,14 +483,20 @@ def record_decision(
         **_write_echo(row),
     }
     if from_remote:
-        review = RemoteDecisionReview(decision_id=row.id, state=REVIEW_UNCONFIRMED)
-        session.add(review)
-        session.flush()
-        # After the decision's own event on the same stream, so the peer has
-        # the decision before (or with) its flag.
-        _emit_review(session, review)
-        out["unconfirmed_remote"] = True
+        _add_remote_review(session, row, out)
     return out
+
+
+def _add_remote_review(session: Session, row: Decision, out: dict) -> None:
+    """Insert the UNCONFIRMED review row for a decision written through the
+    public remote surface, in the caller's transaction, and emit its review
+    event. Called after the decision's own event on the same stream, so the
+    peer has the decision before (or with) its flag."""
+    review = RemoteDecisionReview(decision_id=row.id, state=REVIEW_UNCONFIRMED)
+    session.add(review)
+    session.flush()
+    _emit_review(session, review)
+    out["unconfirmed_remote"] = True
 
 
 def supersede_decision(
@@ -490,6 +507,7 @@ def supersede_decision(
     scope: str | None = None,
     *,
     allow_markup: bool = False,
+    from_remote: bool = False,
 ) -> dict:
     """Record a new decision that supersedes an existing one. The prior row stays
     in the table for audit; future reads return only the new leaf by default.
@@ -500,8 +518,15 @@ def supersede_decision(
 
     Refuses leaked tool-call markup exactly as `record_decision` does (#200),
     before the prior is even looked up; the result carries the same echo.
+
+    `from_remote=True` (only via `remote_supersede_decision`) also inserts the
+    UNCONFIRMED remote review row in this same transaction, exactly as a
+    remote `record_decision` does.
     """
-    check_decision_text(decision, rationale, allow_markup=allow_markup)
+    check_decision_text(
+        decision, rationale, allow_markup=allow_markup,
+        offer_escape_hatch=not from_remote,
+    )
     try:
         prior_uuid = uuid.UUID(str(prior_decision_id))
     except (ValueError, AttributeError) as exc:
@@ -539,7 +564,7 @@ def supersede_decision(
         EVENT_DECISION_SUPERSEDED,
         replication_stream.decision_payload(row),
     )
-    return {
+    out = {
         "id": str(row.id),
         "scope": prior.scope_slug,
         "decision": _decision_summary(row.decision),
@@ -547,6 +572,108 @@ def supersede_decision(
         "supersedes": str(prior.id),
         **_write_echo(row),
     }
+    if from_remote:
+        _add_remote_review(session, row, out)
+    return out
+
+
+_FIND_THE_ID = (
+    "Find the id in the `nearby` list of an earlier record_decision result, "
+    "or with list_decisions, applicable_decisions or governance_corpus_search."
+)
+
+
+def decision_brief(d: Decision) -> dict:
+    """id + one-line summary + recorded date: what a voice session reads out."""
+    return {
+        "id": str(d.id),
+        "decision": _decision_summary(d.decision),
+        "recorded_at": d.recorded_at.isoformat() if d.recorded_at else None,
+    }
+
+
+def remote_supersede_decision(
+    session: Session,
+    prior_decision_id: str,
+    scope_id: uuid.UUID | str,
+    scope_slug: str,
+    decision: str,
+    rationale: str | None = None,
+) -> dict:
+    """The remote surface's supersede (#373): checks the prior at record time,
+    then records through `supersede_decision(from_remote=True)` — the same
+    supersession, events and review row as every other path — in the caller's
+    ONE transaction. Any refusal raises `SupersedeRefusedError` before a row
+    is written; the caller's `session_scope` rolls back, so nothing is stored.
+
+    Checks: the id is a full decision id (the main surface does not resolve
+    short prefixes, so neither does this); the prior exists; it is on the
+    same scope (`scope_id`) as the new decision; it was not rejected by the
+    owner; and it is a CURRENT leaf (nothing un-rejected supersedes it).
+
+    Race: the prior row is locked `FOR UPDATE` before the leaf check, so two
+    remote calls superseding the same prior serialize; the second re-reads
+    after the first commits, sees the new superseder and is refused as
+    already superseded. (The main `supersede_decision` takes no such lock:
+    the main surface deliberately allows a branch.)
+
+    The result is `supersede_decision`'s, plus `replaced`: the prior's id,
+    one-line summary and recorded date."""
+    check_decision_text(decision, rationale, offer_escape_hatch=False)
+    raw = (prior_decision_id or "").strip()
+    try:
+        prior_uuid = uuid.UUID(raw)
+    except (ValueError, AttributeError):
+        raise SupersedeRefusedError(
+            f"Nothing was stored: supersedes={prior_decision_id!r} is not a "
+            "full decision id. Pass the whole id, 36 characters like "
+            "'3f1c2a9e-0b7d-4c55-9a51-2e8f6d4b7c10'; a short prefix is not "
+            f"accepted. {_FIND_THE_ID}"
+        ) from None
+    sid = scope_id if isinstance(scope_id, uuid.UUID) else uuid.UUID(str(scope_id))
+    prior = session.scalars(
+        select(Decision).where(Decision.id == prior_uuid).with_for_update()
+    ).first()
+    if prior is None:
+        raise SupersedeRefusedError(
+            f"Nothing was stored: no decision has the id {raw!r}. "
+            f"{_FIND_THE_ID}"
+        )
+    if prior.scope_id != sid:
+        raise SupersedeRefusedError(
+            f"Nothing was stored: decision {raw!r} is on scope "
+            f"{prior.scope_slug!r}, not {scope_slug!r}. A decision can only "
+            "replace an earlier decision on the same scope. Record this "
+            "decision without `supersedes` and name the other decision in the "
+            "rationale instead."
+        )
+    review = session.get(RemoteDecisionReview, prior.id)
+    if review is not None and review.state == REVIEW_REJECTED:
+        raise SupersedeRefusedError(
+            f"Nothing was stored: decision {raw!r} was rejected by the owner "
+            "and is not a current decision, so there is nothing to replace. "
+            "Record this decision without `supersedes`."
+        )
+    superseder = session.scalars(
+        select(Decision)
+        .where(
+            Decision.supersedes_id == prior.id,
+            Decision.id.not_in(rejected_ids_subquery()),
+        )
+        .order_by(Decision.recorded_at.desc(), Decision.id.desc())
+    ).first()
+    if superseder is not None:
+        raise SupersedeRefusedError(
+            f"Nothing was stored: decision {raw!r} is already superseded by "
+            f"{superseder.id} ({_decision_summary(superseder.decision)!r}), so "
+            "it is no longer current. If this decision replaces that newer "
+            "one, pass its id in `supersedes` instead."
+        )
+    out = supersede_decision(
+        session, str(prior.id), decision, rationale, from_remote=True
+    )
+    out["replaced"] = decision_brief(prior)
+    return out
 
 
 def mark_decisions_compatible(
@@ -639,9 +766,13 @@ def get_decision(session: Session, decision_id: str) -> dict:
     # a §6 partition race), so the scalar pick must be deterministic — the
     # NEWEST superseder, id-tiebroken — or converged stores would answer
     # differently. `concurrent_with` below is where a competing pair surfaces.
+    # A rejected remote superseder does not replace anything (#373).
     superseded_by = session.scalars(
         select(Decision.id)
-        .where(Decision.supersedes_id == d.id)
+        .where(
+            Decision.supersedes_id == d.id,
+            Decision.id.not_in(rejected_ids_subquery()),
+        )
         .order_by(Decision.recorded_at.desc(), Decision.id.desc())
     ).first()
     row = {
@@ -709,11 +840,7 @@ def list_decisions(
     )
     if not include_superseded:
         stmt = stmt.where(
-            branching.leaf_filter(
-                Decision.id,
-                Decision.supersedes_id,
-                Decision.scope_id == sid,
-            ),
+            current_leaf_filter(Decision.scope_id == sid),
             Decision.id.not_in(rejected_ids_subquery()),
         )
     rows = list(session.scalars(stmt))
@@ -730,6 +857,7 @@ def list_decisions(
             .where(
                 Decision.scope_id == sid,
                 Decision.supersedes_id.is_not(None),
+                Decision.id.not_in(rejected_ids_subquery()),
             )
             .order_by(Decision.recorded_at, Decision.id)
         ):
