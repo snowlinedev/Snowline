@@ -88,9 +88,11 @@ specs/plans/references (`applicable_artifacts`, `get_artifact`, \
 best-matching `section`: read just that with `get_artifact_section`. For a \
 large artifact, read `get_artifact_outline` and then only the sections you need. \
 `applicable_*` walk the scope tree upward, halting at the first isolated \
-ancestor. The one write is `record_decision`, which only \
-ADDS a decision; superseding a decision or changing an artifact happens on the \
-tailnet `main` surface.\
+ancestor. The one write is `record_decision`. When the new decision replaces \
+an earlier one on the same scope, pass that decision's id as `supersedes`: the \
+earlier one stops being current at once, and the result says what was \
+replaced. Every result also lists `nearby` current decisions, to find that id. \
+Artifacts cannot be changed here.\
 """
 
 # Caps on the remote `record_decision` (the public door): far above any real
@@ -1174,14 +1176,18 @@ def build_remote_surface(
 
     A THIRD FastMCP instance carrying the real-graph READ tools (the same
     handlers `main` and `shadow` register, via `_register_read_tools`) plus ONE
-    write: a narrowed `record_decision` that only ADDS a leaf — size-capped,
-    and marked in the rationale as recorded remotely (owner decision,
-    2026-11-29: Claude.ai must be able to record decisions). Nothing here can
-    change or retire an existing decision or artifact: `supersede_decision`,
-    every artifact write and the shadow writes are absent by construction, so
-    the worst a misled cloud agent can do is add a visible decision the owner
-    supersedes from `main`. A tool added to `main` later does NOT appear here
-    unless it is added deliberately."""
+    write: a narrowed `record_decision` — size-capped, and marked in the
+    rationale as recorded remotely (owner decision, 2026-11-29: Claude.ai must
+    be able to record decisions). Its optional `supersedes` (#373, decision
+    5331f8af: a remote session has the same authority as a typed one, and a
+    remote supersede takes effect when recorded) replaces an earlier decision
+    on the same scope through the same supersession `supersede_decision`
+    performs, after record-time checks that store nothing on refusal. The
+    remote decision is still recorded unconfirmed (review row), so the owner
+    can reject it from `main`; rejecting a superseding remote decision makes
+    the prior current again. Every artifact write, the shadow writes and the
+    owner-review tools are absent by construction. A tool added to `main`
+    later does NOT appear here unless it is added deliberately."""
     client: ScopeClient = scope_client or HttpScopeClient()
     mclient: MilestoneClient = milestone_client or HttpMilestoneClient()
     mcp = FastMCP(
@@ -1192,7 +1198,9 @@ def build_remote_surface(
     )
     _register_read_tools(mcp, client, mclient)
 
-    def _record_decision_sync(scope: str, decision: str, rationale: str | None):
+    def _record_decision_sync(
+        scope: str, decision: str, rationale: str | None, supersedes: str | None
+    ):
         sc = client.resolve(scope)
         if sc is None:
             raise ScopeNotFoundError(f"no scope with slug {scope!r}")
@@ -1201,37 +1209,89 @@ def build_remote_surface(
             if rationale and rationale.strip()
             else REMOTE_DECISION_MARKER
         )
+        # ONE transaction: the prior's checks, the new row, the supersede link,
+        # the review row and their outbox events commit together or not at all.
         with session_scope() as session:
-            return decisions.record_decision(
-                session,
-                scope_slug=sc["slug"],
-                scope_id=sc["id"],
-                decision=decision,
-                rationale=marked,
-                from_remote=True,
+            if supersedes is None:
+                out = decisions.record_decision(
+                    session,
+                    scope_slug=sc["slug"],
+                    scope_id=sc["id"],
+                    decision=decision,
+                    rationale=marked,
+                    from_remote=True,
+                )
+                out["replaced"] = None
+            else:
+                out = decisions.remote_supersede_decision(
+                    session,
+                    supersedes,
+                    scope_id=sc["id"],
+                    scope_slug=sc["slug"],
+                    decision=decision,
+                    rationale=marked,
+                )
+        # Nearby current decisions: a read AFTER the write committed, so a
+        # search failure can never undo or block the recorded decision.
+        exclude = [out["id"]] + ([out["supersedes"]] if out["supersedes"] else [])
+        try:
+            with session_scope() as session:
+                out["nearby"] = search.nearby_decisions(
+                    session, decision, sc["id"], sc["slug"], exclude_ids=exclude
+                )
+        except Exception as exc:  # noqa: BLE001 - the write already landed
+            out["nearby"] = []
+            out["nearby_error"] = (
+                f"the decision was recorded, but the nearby search failed: "
+                f"{type(exc).__name__}"
             )
+        return out
 
     @mcp.tool()
     async def record_decision(
-        scope: str, decision: str, rationale: str | None = None
+        scope: str,
+        decision: str,
+        rationale: str | None = None,
+        supersedes: str | None = None,
     ) -> dict:
-        """Record a NEW design/planning decision against a scope (a Snowline
+        """Record a design/planning decision against a scope (a Snowline
         slug, `owner/repo`). Record one only when the user has actually made
         the decision in this conversation; state it in their terms and put the
         why in `rationale`.
 
-        This only ADDS a decision. It cannot change, replace or retire an
-        existing one (that is `supersede_decision`, on the tailnet `main`
-        surface only); if this decision overrides an earlier one, say so in the
-        rationale and name the earlier id. `decision` is at most 4,000
-        characters and `rationale` at most 8,000. The stored rationale is
-        marked as recorded through the remote surface, and the decision stays
-        unconfirmed until the owner reviews it.
+        If this decision REPLACES an earlier decision on the same scope, pass
+        the earlier decision's id as `supersedes`. The earlier one stops being
+        current straight away, and the new one is linked to it. Use the full
+        id, not a short prefix. To find it: the `nearby` list in an earlier
+        result of this tool, `list_decisions`, `applicable_decisions`, or
+        `governance_corpus_search`. Leave `supersedes` out when nothing is
+        being replaced.
 
-        Put the decision in `decision` and the why in `rationale`, as two
-        separate plain-text arguments. A write whose text contains tool-call
-        markup (for example `</decision>`, `<parameter name=`, `</parameter>`)
-        is refused and nothing is stored. The result echoes the stored text in
+        If `supersedes` cannot be used, the call is refused, the reason is
+        given, and NOTHING is stored, so you can fix it and try again: the id
+        is not a full id, no decision has it, it was already replaced by a
+        newer decision (the message names the current one; replace that
+        instead if that is what you mean), the owner rejected it, or it is on another
+        scope. Replacing works only within one scope; for a decision on
+        another scope, record without `supersedes` and name that decision in
+        the rationale.
+
+        The result reads back what happened: `id` and `decision` (a one-line
+        summary) for the new decision, `replaced` (the id, one-line summary
+        and recorded date of the decision it replaced, or null), and
+        `nearby`: up to 5 current decisions on the scope that read most like
+        this one (id, summary, recorded date). If `nearby` shows a decision
+        this one replaces and you did not pass `supersedes`, tell the user:
+        both now stand, and the owner can sort that out. Do not record the
+        same decision again, which would only add a duplicate.
+
+        `decision` is at most 4,000 characters and `rationale` at most 8,000.
+        The stored rationale is marked as recorded through the remote surface,
+        and the decision stays unconfirmed until the owner reviews it. Put the
+        decision in `decision` and the why in `rationale`, as two separate
+        plain-text arguments. A write whose text contains tool-call markup
+        (for example `</decision>`, `<parameter name=`, `</parameter>`) is
+        refused and nothing is stored. The result echoes the stored text in
         `decision_full`, and `rationale_stored` / `rationale_chars` describe
         the stored rationale (which includes the remote marker).
         """
@@ -1252,8 +1312,11 @@ def build_remote_surface(
         decisions.check_decision_text(
             decision, rationale, offer_escape_hatch=False
         )
+        # A blank `supersedes` means "replaces nothing", like leaving it out.
+        if supersedes is not None and not supersedes.strip():
+            supersedes = None
         return await anyio.to_thread.run_sync(
-            _record_decision_sync, scope, decision.strip(), rationale
+            _record_decision_sync, scope, decision.strip(), rationale, supersedes
         )
 
     install_text_safe_pre_parse(mcp)

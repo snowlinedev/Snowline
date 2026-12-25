@@ -43,6 +43,7 @@ filtered outline does.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from sqlalchemy import bindparam, func, null, or_, select, text as sql_text, true
@@ -105,7 +106,8 @@ def _decision_stmt_parts(scope_id: uuid.UUID | None):
     is intra-scope, so this equals the per-scope leaf filter)."""
     text = func.concat_ws(" ", Decision.decision, Decision.rationale)
     filters = [
-        branching.leaf_filter(Decision.id, Decision.supersedes_id, true()),
+        # A rejected remote superseder does not hide its prior (#373).
+        decisions.current_leaf_filter(true()),
         Decision.id.not_in(decisions.rejected_ids_subquery()),
     ]
     if scope_id is not None:
@@ -404,4 +406,72 @@ def corpus_search(
         out["meta"] = {k: sorted(v) for k, v in flt.items()}
         if scan_truncated:
             out["meta_scan_truncated"] = True
+    return out
+
+
+# --- nearby decisions (#373) -------------------------------------------------
+# After a remote `record_decision`, the result lists the nearest CURRENT
+# decisions on the same scope, so the session can see which earlier decision
+# (if any) it should have named in `supersedes`. Full-text, via
+# `corpus_search`, on the new decision's own words.
+NEARBY_LIMIT = 5
+_NEARBY_MAX_TERMS = 40
+# Read a few more hits than shown: artifacts governing the scope share the
+# ranked page, and the new decision and the prior it replaced are dropped.
+_NEARBY_SEARCH_LIMIT = 25
+_WORD = re.compile(r"[^\W_]{3,}")
+
+
+def _any_word_query(text: str) -> str | None:
+    """`websearch_to_tsquery` ANDs bare words, so a whole decision as the
+    query would match almost nothing. Join its distinct words with `or`
+    instead (websearch syntax), so ranking decides closeness. None when the
+    text has no usable word."""
+    seen: dict[str, None] = {}
+    for w in _WORD.findall(text or ""):
+        seen.setdefault(w.lower(), None)
+        if len(seen) >= _NEARBY_MAX_TERMS:
+            break
+    words = [w for w in seen if w != "or"]
+    return " or ".join(words) if words else None
+
+
+def nearby_decisions(
+    session: Session,
+    text: str,
+    scope_id: uuid.UUID | str,
+    scope_slug: str,
+    exclude_ids=(),
+    limit: int = NEARBY_LIMIT,
+) -> list[dict]:
+    """The nearest current decisions on ONE scope to `text`: at most `limit`
+    rows of `id`, one-line `decision` summary and `recorded_at`, best match
+    first, never one of `exclude_ids`. Unconfirmed remote decisions carry
+    `unconfirmed_remote: true`. Rejected and superseded decisions never
+    appear (the corpus search serves current leaves only)."""
+    query = _any_word_query(text)
+    if query is None:
+        return []
+    skip = {str(i) for i in exclude_ids}
+    found = corpus_search(
+        session, query, scope_id=scope_id, scope_slug=scope_slug,
+        limit=_NEARBY_SEARCH_LIMIT,
+    )
+    hits = [
+        r for r in found["results"]
+        if r["kind"] == "decision" and r["id"] not in skip
+    ][:limit]
+    if not hits:
+        return []
+    ids = [uuid.UUID(r["id"]) for r in hits]
+    rows = {d.id: d for d in session.scalars(select(Decision).where(Decision.id.in_(ids)))}
+    out = []
+    for r, key in zip(hits, ids):
+        d = rows.get(key)
+        if d is None:
+            continue
+        row = decisions.decision_brief(d)
+        if r.get("unconfirmed_remote"):
+            row["unconfirmed_remote"] = True
+        out.append(row)
     return out
