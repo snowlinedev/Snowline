@@ -80,29 +80,17 @@ class Instance:
                 s.commit()
         return out
 
-    def review(self, verb: str, name: str, at: datetime) -> dict:
-        fn = {
-            "confirm": memory.confirm_remote_memory,
-            "reject": memory.reject_remote_memory,
-        }[verb]
-        with _authoring(self.source_id, at):
-            with self.sessions() as s:
-                out = fn(s, name)
-                s.commit()
-        return out
-
-    def review_state(self, name: str):
-        """The stored review state for `name`, or None when there is no row."""
-        from snowline_memory.models import RemoteMemoryReview
-
+    def source(self, name: str):
+        """The stored source mark for `name` (read shape), or the string
+        'missing' when there is no row."""
         with self.sessions() as s:
-            row = s.get(RemoteMemoryReview, name)
-            return None if row is None else row.state
-
-    def pending(self) -> list[str]:
-        with self.sessions() as s:
-            out = memory.list_unconfirmed_remote_memories(s)
-        return [m["name"] for m in out["memories"]]
+            m = s.scalar(select(Memory).where(Memory.name == name))
+            if m is None:
+                return "missing"
+            return (
+                None if m.source_kind is None
+                else {"kind": m.source_kind, "run_id": m.source_run_id}
+            )
 
     def register(self, name: str):
         """The stored register for `name`: (content, forgotten, last_source_id) or
@@ -544,7 +532,7 @@ def test_memory_app_serves_the_backfill_open_verb(db_session):
     assert resp.json()["enumerated"] == {EVENT_MEMORY_SET: 1}
 
 
-# --- the remote-write review register (memory.remote_review_set) -------------
+# --- the #386 source mark ---------------------------------------------------
 
 
 def _sync(a: Instance, b: Instance) -> None:
@@ -552,111 +540,145 @@ def _sync(a: Instance, b: Instance) -> None:
     _deliver(b, a)
 
 
-def test_remote_save_on_one_instance_is_flagged_on_the_other(hub_spoke):
-    """The failover case: a memory saved through the SPOKE's public door
-    arrives on the hub still unconfirmed."""
+REMOTE = {"kind": "remote", "run_id": None}
+TYPED = {"kind": "typed", "run_id": None}
+
+
+def _legacy_review(inst: Instance, name: str, state: str, at: datetime) -> None:
+    """A `memory.remote_review_set` exactly as a peer on the older code sends it."""
+    with inst.sessions() as s:
+        memory.apply_event(
+            s,
+            {
+                "event_type": EVENT_MEMORY_REMOTE_REVIEW_SET,
+                "payload": {
+                    "name": name,
+                    "state": state,
+                    "event_at": at.isoformat(),
+                    "source_id": "old.memory",
+                },
+            },
+        )
+        s.commit()
+
+
+def _legacy_set(inst: Instance, name: str, content: str, at: datetime) -> None:
+    """A `memory.set` from a peer on the older code: no `source` key."""
+    with inst.sessions() as s:
+        memory.apply_event(
+            s,
+            {
+                "event_type": EVENT_MEMORY_SET,
+                "payload": {
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "name": name,
+                    "description": content,
+                    "content": content,
+                    "kind": "project",
+                    "scope_slug": None,
+                    "event_at": at.isoformat(),
+                    "source_id": "old.memory",
+                },
+            },
+        )
+        s.commit()
+
+
+def test_source_mark_replicates_both_directions(hub_spoke):
     hub, spoke = hub_spoke
     _pair(hub, spoke)
     spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
     spoke.remember("trusted", "local", _t(2))
+    hub.remember("from-a-run", "run output", _t(3), source=("musher", "run-5"))
     _sync(spoke, hub)
-    assert hub.review_state("from-the-door") == "unconfirmed"
-    assert hub.pending() == ["from-the-door"]
-    assert hub.review_state("trusted") is None
+    for name, want in (
+        ("from-the-door", REMOTE),
+        ("trusted", TYPED),
+        ("from-a-run", {"kind": "musher", "run_id": "run-5"}),
+    ):
+        assert hub.source(name) == spoke.source(name) == want
+    # Reads on the peer carry it, and the remote memory is simply in force.
+    with hub.sessions() as s:
+        got = memory.recall(s, query="planted")["memories"][0]
+        listed = memory.list_memories(s, source="remote")
+    assert got["source"] == REMOTE and "unconfirmed_remote" not in got
+    assert [m["name"] for m in listed["memories"]] == ["from-the-door"]
 
 
-def test_confirm_on_one_instance_clears_the_flag_on_the_other(hub_spoke):
-    hub, spoke = hub_spoke
-    _pair(hub, spoke)
-    spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
-    _sync(spoke, hub)
-    hub.review("confirm", "from-the-door", _t(5))
-    _sync(hub, spoke)
-    assert spoke.review_state("from-the-door") == "confirmed"
-    assert spoke.pending() == [] and hub.pending() == []
-    # Re-delivery of the older unconfirmed state cannot reopen it.
-    with spoke.sessions() as s:
-        memory.apply_event(
-            s,
-            {
-                "event_type": EVENT_MEMORY_REMOTE_REVIEW_SET,
-                "payload": {
-                    "name": "from-the-door",
-                    "state": "unconfirmed",
-                    "event_at": _t(1).isoformat(),
-                    "source_id": spoke.source_id,
-                },
-            },
-        )
-        s.commit()
-    assert spoke.review_state("from-the-door") == "confirmed"
-
-
-def test_reject_on_one_instance_forgets_and_drops_the_review_on_the_other(hub_spoke):
-    hub, spoke = hub_spoke
-    _pair(hub, spoke)
-    spoke.remember("from-the-door", "planted", _t(1), from_remote=True)
-    _sync(spoke, hub)
-    hub.review("reject", "from-the-door", _t(5))
-    _sync(hub, spoke)
-    assert spoke.register("from-the-door")[1] is True  # tombstoned
-    assert spoke.review_state("from-the-door") is None
-    assert hub.review_state("from-the-door") is None
-
-
-def test_a_later_remote_save_reopens_a_confirmed_review_everywhere(hub_spoke):
+def test_source_is_the_latest_writer_everywhere(hub_spoke):
+    """An upsert replaces the mark with the content (LWW register value), so
+    both instances agree on who wrote what the memory says now."""
     hub, spoke = hub_spoke
     _pair(hub, spoke)
     spoke.remember("note", "v1", _t(1), from_remote=True)
     _sync(spoke, hub)
-    hub.review("confirm", "note", _t(2))
-    hub.forget("note", _t(3))
+    hub.remember("note", "v2", _t(2), source=("musher", "r9"))
     _sync(hub, spoke)
-    spoke.remember("note", "v2", _t(4), from_remote=True)
-    _sync(spoke, hub)
-    assert hub.review_state("note") == "unconfirmed"
-    assert spoke.review_state("note") == "unconfirmed"
-    assert hub.pending() == ["note"]
+    assert hub.source("note") == spoke.source("note") == {"kind": "musher", "run_id": "r9"}
+    # A write that LOSES the LWW compare does not move the mark either.
+    _legacy_set(hub, "note", "stale", _t(1))
+    assert hub.source("note") == {"kind": "musher", "run_id": "r9"}
 
 
-def test_review_older_than_the_tombstone_is_ignored(hub_spoke):
-    """A review that reaches an instance after the memory it reviewed was
-    forgotten must not leave a row behind."""
-    hub, spoke = hub_spoke
-    _pair(hub, spoke)
-    hub.remember("note", "v1", _t(1))
-    hub.forget("note", _t(5))
-    with hub.sessions() as s:
-        memory.apply_event(
-            s,
-            {
-                "event_type": EVENT_MEMORY_REMOTE_REVIEW_SET,
-                "payload": {
-                    "name": "note",
-                    "state": "unconfirmed",
-                    "event_at": _t(2).isoformat(),
-                    "source_id": spoke.source_id,
-                },
-            },
-        )
-        s.commit()
-    assert hub.review_state("note") is None
-
-
-def test_backfill_enumerates_live_review_states(hub_spoke):
+def test_older_peer_set_reads_not_recorded_then_its_review_marks_remote(hub_spoke):
     hub, _spoke = hub_spoke
-    hub.remember("pending", "p", _t(1), from_remote=True)
-    hub.remember("done", "d", _t(2), from_remote=True)
-    hub.review("confirm", "done", _t(3))
-    hub.remember("gone", "g", _t(4), from_remote=True)
+    _legacy_set(hub, "door", "planted", _t(1))
+    assert hub.source("door") is None  # not recorded, never typed
+    _legacy_review(hub, "door", "unconfirmed", _t(1) + timedelta(microseconds=5))
+    assert hub.source("door") == REMOTE
+    # A later `confirmed` from the old peer changes nothing.
+    _legacy_review(hub, "door", "confirmed", _t(5))
+    assert hub.source("door") == REMOTE
+
+
+def test_older_peer_confirm_never_marks_a_later_typed_upsert_remote(hub_spoke):
+    """Old peer: remote save at T1, typed upsert at T2, confirm at T3. The
+    confirm's clock (T3) is newer than the T2 content, but T2 was not a
+    remote write, so it must not be marked remote."""
+    hub, _spoke = hub_spoke
+    _legacy_set(hub, "note", "remote v1", _t(1))
+    _legacy_set(hub, "note", "typed v2", _t(2))
+    _legacy_review(hub, "note", "confirmed", _t(3))
+    assert hub.source("note") is None
+    # The late `unconfirmed` for the T1 save is older than T2: ignored too.
+    _legacy_review(hub, "note", "unconfirmed", _t(1) + timedelta(microseconds=5))
+    assert hub.source("note") is None
+
+
+def test_older_peer_review_never_overwrites_a_recorded_source(hub_spoke):
+    hub, _spoke = hub_spoke
+    hub.remember("note", "typed", _t(5))
+    _legacy_review(hub, "note", "unconfirmed", _t(6))
+    assert hub.source("note") == TYPED
+
+
+def test_older_peer_review_older_than_the_value_or_tombstone_is_ignored(hub_spoke):
+    hub, _spoke = hub_spoke
+    _legacy_set(hub, "note", "v2", _t(5))
+    _legacy_review(hub, "note", "unconfirmed", _t(2))  # reviewed an older value
+    assert hub.source("note") is None
+    hub.remember("gone", "g", _t(1))
     hub.forget("gone", _t(5))
+    _legacy_review(hub, "gone", "unconfirmed", _t(6))
+    assert hub.register("gone")[1] is True  # still a tombstone
+    # An unknown state still parks loudly.
+    with pytest.raises(ValueError):
+        _legacy_review(hub, "note", "maybe", _t(9))
+
+
+def test_backfill_carries_the_source(hub_spoke):
+    hub, spoke = hub_spoke
+    hub.remember("r", "remote one", _t(1), from_remote=True)
+    hub.remember("m", "musher one", _t(2), source=("musher", "run-x"))
     with hub.sessions() as s:
-        reviews = {
-            p["name"]: p["state"]
+        sets = {
+            p["name"]: p["source"]
             for t, p in memory.enumerate_backfill(s)
-            if t == EVENT_MEMORY_REMOTE_REVIEW_SET
+            if t == EVENT_MEMORY_SET
         }
-    assert reviews == {"pending": "unconfirmed", "done": "confirmed"}
+        types = {t for t, _p in memory.enumerate_backfill(s)}
+    assert sets == {"r": REMOTE, "m": {"kind": "musher", "run_id": "run-x"}}
+    assert EVENT_MEMORY_REMOTE_REVIEW_SET not in types
 
 
 # --- N-1 skew guard (decision 54447516, #216) ---------------------------------
@@ -673,7 +695,6 @@ def test_emitted_payload_keys_match_declared(hub_spoke):
     hub.remember("k1", "body 2", _t(2))
     hub.forget("k1", _t(3))
     hub.remember("k2", "remote body", _t(4), from_remote=True)
-    hub.review("confirm", "k2", _t(5))
     driven: dict[str, list[dict]] = {}
     for row in hub.outbox():
         driven.setdefault(row.event_type, []).append(row.payload["payload"])

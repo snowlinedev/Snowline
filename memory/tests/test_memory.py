@@ -521,7 +521,11 @@ def test_model_declares_the_migration_indexes():
     from snowline_memory.models import Memory
 
     idx = {i.name: i for i in Memory.__table__.indexes}
-    assert set(idx) == {"ix_memories_scope_slug", "ix_memories_search_vector"}
+    assert set(idx) == {
+        "ix_memories_scope_slug",
+        "ix_memories_search_vector",
+        "ix_memories_source_event",
+    }
     assert [c.name for c in idx["ix_memories_scope_slug"].columns] == ["scope_slug"]
     gin = idx["ix_memories_search_vector"]
     assert [c.name for c in gin.columns] == ["search_vector"]
@@ -632,6 +636,7 @@ def test_row_shape_pins_keys(db_session):
         "scope",
         "created_at",
         "updated_at",
+        "source",
         "created",
     }
     assert row["scope"] == "acme/widget"
@@ -657,6 +662,7 @@ def test_recall_row_shape_pins_keys_with_query(db_session):
         "scope",
         "created_at",
         "updated_at",
+        "source",
         "rank",
     }
     assert row["scope"] == "acme/widget"
@@ -678,6 +684,7 @@ def test_recall_row_shape_pins_keys_without_query(db_session):
         "scope",
         "created_at",
         "updated_at",
+        "source",
     }
     assert row["scope"] == "acme/widget"
     assert row["kind"] == "user"
@@ -689,7 +696,9 @@ def test_header_shape_pins_keys(db_session):
     )
     out = memory.list_memories(db_session)
     hdr = out["memories"][0]
-    assert set(hdr.keys()) == {"name", "description", "kind", "scope", "updated_at"}
+    assert set(hdr.keys()) == {
+        "name", "description", "kind", "scope", "updated_at", "source",
+    }
     assert hdr["scope"] == "acme/widget"
     assert hdr["kind"] == "feedback"
 

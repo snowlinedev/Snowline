@@ -50,6 +50,16 @@ def _record(surface, **args) -> dict:
     return _result(anyio.run(surface.call_tool, "record_decision", args))
 
 
+def _seed_rejected(decision_id, note="no") -> None:
+    """Reject a decision the way a rejection still arrives since #386 (the
+    reject tool is gone): a replicated `decision.remote_review_set` from a
+    peer on the older code, or a row that predates the #386 migration."""
+    with session_scope() as s:
+        decisions.merge_remote_review(
+            s, uuid.UUID(str(decision_id)), decisions.REVIEW_REJECTED, note=note
+        )
+
+
 def _main_record(client, decision, scope="acme/widget") -> str:
     sc = client.resolve(scope)
     with session_scope() as s:
@@ -109,15 +119,17 @@ def test_valid_supersede_replaces_the_prior(db_session, remote, client):
         "decision": "Widgets ship in blue packaging",
         "recorded_at": prior["recorded_at"],
     }
-    assert out["unconfirmed_remote"] is True
+    assert out["source"] == {"kind": "remote", "run_id": None}
+    assert "unconfirmed_remote" not in out
     assert out["decision_full"] == "Widgets ship in green packaging"
 
     db_session.expire_all()
     new = db_session.get(Decision, uuid.UUID(out["id"]))
     assert str(new.supersedes_id) == prior["id"]
     assert new.rationale == f"new brand\n\n{REMOTE_DECISION_MARKER}"
-    # Recorded exactly like any remote decision: an unconfirmed review row.
-    assert db_session.get(RemoteDecisionReview, new.id).state == "unconfirmed"
+    # Recorded exactly like any remote decision: marked remote, no review row.
+    assert new.source_kind == "remote"
+    assert db_session.get(RemoteDecisionReview, new.id) is None
     # The prior is no longer current; the new one is.
     assert _current_ids(db_session, client) == {out["id"]}
     got = decisions.get_decision(db_session, prior["id"])
@@ -143,8 +155,8 @@ def test_supersede_a_main_surface_decision(db_session, remote, client):
 
 def test_superseding_emits_the_main_paths_events(db_session, remote, client):
     """Replication reuses the main supersede path's events: the superseding
-    leaf goes out as `decision.superseded` (carrying `supersedes_id`) and the
-    review state still goes out as `decision.remote_review_set`."""
+    leaf goes out as `decision.superseded` (carrying `supersedes_id` and the
+    `remote` source mark); no review event goes out any more (#386)."""
     from snowline_plugin_sdk.replication import emit as sdk_emit
     from snowline_plugin_sdk.replication.models import ReplicationOutboxRow
 
@@ -163,11 +175,12 @@ def test_superseding_emits_the_main_paths_events(db_session, remote, client):
         select(ReplicationOutboxRow).order_by(ReplicationOutboxRow.seq)
     ))
     assert [r.event_type for r in rows] == [
-        "decision.recorded", "decision.superseded", "decision.remote_review_set",
+        "decision.recorded", "decision.superseded",
     ]
     assert rows[1].payload["payload"]["id"] == out["id"]
     assert rows[1].payload["payload"]["supersedes_id"] == prior
-    assert rows[2].payload["payload"]["decision_id"] == out["id"]
+    assert rows[1].payload["payload"]["source"] == {"kind": "remote", "run_id": None}
+    assert rows[0].payload["payload"]["source"] == {"kind": "typed", "run_id": None}
 
 
 # --- refusals store nothing -------------------------------------------------
@@ -225,8 +238,7 @@ def test_refuses_other_scope(db_session, remote, client):
 
 def test_refuses_rejected_prior(db_session, remote):
     prior = _record(remote, decision="planted")
-    with session_scope() as s:
-        decisions.reject_remote_decision(s, prior["id"], "no")
+    _seed_rejected(prior["id"])
     _refused(db_session, remote, "rejected by the owner",
              decision="new", supersedes=prior["id"])
 
@@ -250,16 +262,18 @@ def test_size_and_markup_limits_still_apply_with_supersedes(db_session, remote, 
 def test_a_failure_after_the_insert_rolls_everything_back(
     db_session, remote, client, monkeypatch
 ):
-    """Atomicity: if the review row fails after the new row and the link were
+    """Atomicity: if the stream emit fails after the new row and the link were
     written, nothing is stored and the prior stays current."""
+    from snowline_governance import replication_stream
+
     prior = _main_record(client, "the prior")
 
     def boom(*_a, **_k):
-        raise RuntimeError("review insert failed")
+        raise RuntimeError("emit failed")
 
-    monkeypatch.setattr(decisions, "_add_remote_review", boom)
+    monkeypatch.setattr(replication_stream, "emit", boom)
     before = _counts(db_session)
-    with pytest.raises(Exception, match="review insert failed"):
+    with pytest.raises(Exception, match="emit failed"):
         _record(remote, decision="new", supersedes=prior)
     assert _counts(db_session) == before
     assert _current_ids(db_session, client) == {prior}
@@ -299,7 +313,7 @@ def test_two_racing_supersedes_one_wins(db_session, client):
     db_session.expire_all()
     rows = db_session.scalars(select(Decision).where(Decision.supersedes_id == uuid.UUID(prior))).all()
     assert [d.decision for d in rows] == ["first writer"]
-    assert db_session.scalar(select(func.count()).select_from(RemoteDecisionReview)) == 1
+    assert db_session.scalar(select(func.count()).select_from(RemoteDecisionReview)) == 0
 
 
 # --- interactions with the review state --------------------------------------
@@ -312,9 +326,7 @@ def test_rejecting_a_superseding_remote_decision_restores_the_prior(
     out = _record(remote, decision="Widgets use gRPC", supersedes=prior)
     assert _current_ids(db_session, client) == {out["id"]}
 
-    surface = build_main_surface(scope_client=client)
-    anyio.run(surface.call_tool, "reject_remote_decision",
-              {"decision_id": out["id"], "reason": "not decided"})
+    _seed_rejected(out["id"], "not decided")
     db_session.expire_all()
     # The prior is the current leaf again on every read.
     assert _current_ids(db_session, client) == {prior}
@@ -332,34 +344,34 @@ def test_rejecting_a_superseding_remote_decision_restores_the_prior(
     assert _current_ids(db_session, client) == {again["id"]}
 
 
-def test_superseding_an_unconfirmed_remote_prior(db_session, remote, client):
+def test_superseding_a_remote_prior(db_session, remote, client):
     a = _record(remote, decision="remote A")
     b = _record(remote, decision="remote B", supersedes=a["id"])
     assert _current_ids(db_session, client) == {b["id"]}
     db_session.expire_all()
-    # Both stay under review; A's review is untouched by being superseded.
-    assert db_session.get(RemoteDecisionReview, uuid.UUID(a["id"])).state == "unconfirmed"
-    assert db_session.get(RemoteDecisionReview, uuid.UUID(b["id"])).state == "unconfirmed"
-    # Rejecting the superseded A changes nothing current: B still stands.
-    decisions.reject_remote_decision(db_session, a["id"])
-    db_session.commit()
+    # Neither has a review row: both are in force with no confirm step.
+    assert db_session.get(RemoteDecisionReview, uuid.UUID(a["id"])) is None
+    assert db_session.get(RemoteDecisionReview, uuid.UUID(b["id"])) is None
+    # A (pre-#386) rejection of the superseded A changes nothing current.
+    _seed_rejected(a["id"])
+    db_session.expire_all()
     assert _current_ids(db_session, client) == {b["id"]}
-    # Rejecting B too leaves no current decision on the chain (both were
-    # refused by the owner).
-    decisions.reject_remote_decision(db_session, b["id"])
-    db_session.commit()
+    # Rejecting B too leaves no current decision on the chain.
+    _seed_rejected(b["id"])
+    db_session.expire_all()
     assert _current_ids(db_session, client) == set()
 
 
-def test_rejecting_superseding_b_restores_unconfirmed_a(db_session, remote, client):
+def test_rejecting_superseding_b_restores_remote_a(db_session, remote, client):
     a = _record(remote, decision="remote A")
     b = _record(remote, decision="remote B", supersedes=a["id"])
-    decisions.reject_remote_decision(db_session, b["id"])
-    db_session.commit()
+    _seed_rejected(b["id"])
+    db_session.expire_all()
     sc = client.resolve("acme/widget")
     rows = decisions.list_decisions(db_session, sc["id"], sc["slug"])["decisions"]
     assert [r["id"] for r in rows] == [a["id"]]
-    assert rows[0]["unconfirmed_remote"] is True
+    assert rows[0]["source"] == {"kind": "remote", "run_id": None}
+    assert "unconfirmed_remote" not in rows[0]
 
 
 # --- nearby -----------------------------------------------------------------
@@ -393,12 +405,14 @@ def test_nearby_excludes_the_superseded_prior_and_is_bounded(db_session, remote,
     assert len(json.dumps(out["nearby"])) < 2_000
 
 
-def test_nearby_flags_unconfirmed_and_empty_when_nothing_matches(db_session, remote):
+def test_nearby_lists_remote_decisions_plainly_and_empty_when_nothing_matches(
+    db_session, remote
+):
     a = _record(remote, decision="Widget gears are brass")
     out = _record(remote, decision="Widget gears are steel")
     assert out["nearby"] == [
         {"id": a["id"], "decision": "Widget gears are brass",
-         "recorded_at": a["recorded_at"], "unconfirmed_remote": True}
+         "recorded_at": a["recorded_at"]}
     ]
     lone = _record(remote, decision="Zebra xylophone quokka", scope="other")
     assert lone["nearby"] == []
@@ -411,7 +425,7 @@ def test_nearby_failure_does_not_undo_the_write(db_session, remote, monkeypatch)
     monkeypatch.setattr(search, "nearby_decisions", boom)
     out = _record(remote, decision="still recorded")
     assert out["nearby"] == [] and "nearby search failed" in out["nearby_error"]
-    assert _counts(db_session) == (1, 1)
+    assert _counts(db_session) == (1, 0)
 
 
 # --- the main surface is unchanged -------------------------------------------
@@ -432,15 +446,17 @@ def test_main_supersede_still_allows_a_branch(db_session, client):
 
 
 def _reject(client, decision_id):
-    surface = build_main_surface(scope_client=client)
-    anyio.run(surface.call_tool, "reject_remote_decision",
-              {"decision_id": decision_id, "reason": "no"})
+    # Since #386 there is no reject tool; a rejection is a pre-#386 row or a
+    # replicated one from a peer on the older code (see `_seed_rejected`).
+    _seed_rejected(decision_id)
 
 
 def _confirm(client, decision_id):
-    surface = build_main_surface(scope_client=client)
-    anyio.run(surface.call_tool, "confirm_remote_decision",
-              {"decision_id": decision_id})
+    # A replicated `confirmed` from an older peer: stores nothing (#386).
+    with session_scope() as s:
+        decisions.merge_remote_review(
+            s, uuid.UUID(decision_id), decisions.REVIEW_CONFIRMED
+        )
 
 
 def _get(client, decision_id) -> dict:

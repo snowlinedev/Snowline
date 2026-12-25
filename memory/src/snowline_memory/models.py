@@ -64,6 +64,8 @@ class Memory(Base):
         # and the DDL stay in parity.
         Index("ix_memories_scope_slug", "scope_slug"),
         Index("ix_memories_search_vector", "search_vector", postgresql_using="gin"),
+        # The cross-scope "what did remote / Musher write since T" read (#386).
+        Index("ix_memories_source_event", "source_kind", "last_event_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -97,32 +99,16 @@ class Memory(Base):
     updated_at: Mapped[datetime] = mapped_column(
         server_default=func.now(), onupdate=func.now()
     )
+    # The SOURCE MARK of the register's LATEST winning write (Snowline#386,
+    # decision 5331f8af): `typed` (an operator session on `main`), `remote`
+    # (the public remote surface) or `musher` (a Musher run, `source_run_id`
+    # set). Part of the replicated register value: it moves with content under
+    # the same LWW rule, so both instances agree. NULL = not recorded (a write
+    # from before the mark existed, or from a peer on the older code).
+    # Provenance only: it never changes whether a memory is in force.
+    source_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    source_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Read-only mirror of the DB-generated FTS column (recall matches/ranks it).
     search_vector: Mapped[str | None] = mapped_column(
         TSVECTOR, Computed(TSVECTOR_EXPR, persisted=True), nullable=True
     )
-
-
-class RemoteMemoryReview(Base):
-    """The owner-review state of a memory saved through the PUBLIC `remote`
-    surface (work item 4a5c16d8). A remote `remember` lands `unconfirmed`;
-    every read flags it until the owner confirms it from the tailnet `main`
-    surface (`confirm_remote_memory`) or rejects it (`reject_remote_memory`,
-    which forgets the memory and drops this row).
-
-    A side table keyed by the register `name`, deliberately NOT a column on
-    `memories`: the `memory.set` register contract stays unchanged. The review
-    state replicates on its own event (`memory.remote_review_set`), so the
-    paired instance flags the same memories. A replicated `memory.set` for the
-    name leaves the row alone; a winning replicated tombstone drops it."""
-
-    __tablename__ = "remote_memory_reviews"
-
-    name: Mapped[str] = mapped_column(String, primary_key=True)
-    # `unconfirmed` | `confirmed` (a rejected memory is forgotten and its row
-    # deleted, so there is no `rejected` state here).
-    state: Mapped[str] = mapped_column(String, nullable=False)
-    recorded_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, server_default=func.now()
-    )
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -11,9 +11,9 @@ Two corpora, merged and ranked:
     read happens on the follow-up `get_artifact`.
   * `decision` — current decision leaves (statement + rationale); superseded
     predecessors stay searchable only through their superseding leaf, matching
-    the default read posture everywhere else. Remote decisions the owner
-    REJECTED never match; unconfirmed ones carry `unconfirmed_remote` +
-    `caution` (work item 4a5c16d8).
+    the default read posture everywhere else. Decisions the owner REJECTED
+    (pre-#386) never match. Each decision hit carries its `source` mark
+    (#386; provenance only).
 
 Row shape mirrors the shadow tool (`{kind, id, snippet, rank}` + per-kind
 identity: artifacts carry `title` + `governs`/`governs_all`, decisions carry
@@ -46,6 +46,7 @@ from __future__ import annotations
 import re
 import uuid
 
+from snowline_plugin_sdk.write_source import source_out
 from sqlalchemy import bindparam, func, null, or_, select, text as sql_text, true
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.types import Integer, Text
@@ -351,26 +352,29 @@ def corpus_search(
     rank = func.ts_rank(vec, tsq)
     snippet = func.ts_headline(_TS_CONFIG, text, tsq)
     stmt = (
-        select(Decision.id, Decision.scope_slug, snippet, rank)
+        select(
+            Decision.id,
+            Decision.scope_slug,
+            snippet,
+            rank,
+            Decision.source_kind,
+            Decision.source_run_id,
+        )
         .where(match, *filters)
         .order_by(rank.desc(), Decision.id.asc())
         .limit(lim)
     )
     dec_rows = session.execute(stmt).all()
-    # ONE batched review read for the matched decisions (never per row).
-    reviews = decisions.review_states(session, [rid for rid, *_ in dec_rows])
     rows.extend(
-        decisions.flag_row(
-            {
-                "kind": "decision",
-                "id": str(rid),
-                "scope": rscope,
-                "snippet": rsnippet,
-                "rank": float(rrank),
-            },
-            reviews.get(rid),
-        )
-        for rid, rscope, rsnippet, rrank in dec_rows
+        {
+            "kind": "decision",
+            "id": str(rid),
+            "scope": rscope,
+            "snippet": rsnippet,
+            "rank": float(rrank),
+            "source": source_out(skind, srun),
+        }
+        for rid, rscope, rsnippet, rrank, skind, srun in dec_rows
     )
     total += (
         session.scalar(
@@ -446,9 +450,8 @@ def nearby_decisions(
 ) -> list[dict]:
     """The nearest current decisions on ONE scope to `text`: at most `limit`
     rows of `id`, one-line `decision` summary and `recorded_at`, best match
-    first, never one of `exclude_ids`. Unconfirmed remote decisions carry
-    `unconfirmed_remote: true`. Rejected and superseded decisions never
-    appear (the corpus search serves current leaves only)."""
+    first, never one of `exclude_ids`. Rejected and superseded decisions
+    never appear (the corpus search serves current leaves only)."""
     query = _any_word_query(text)
     if query is None:
         return []
@@ -470,8 +473,5 @@ def nearby_decisions(
         d = rows.get(key)
         if d is None:
             continue
-        row = decisions.decision_brief(d)
-        if r.get("unconfirmed_remote"):
-            row["unconfirmed_remote"] = True
-        out.append(row)
+        out.append(decisions.decision_brief(d))
     return out

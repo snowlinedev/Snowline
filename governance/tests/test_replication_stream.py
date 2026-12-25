@@ -120,11 +120,14 @@ def _drive_full_write_surface(db_session) -> None:
         db_session, uuid.UUID(pa["id"]), uuid.UUID(pb["id"])
     )
     decisions.mark_decisions_compatible(db_session, pa["id"], pb["id"])
-    # Remote-write review (Snowline#341): record, confirm, and reject.
-    r1 = decisions.record_decision(db_session, scope, sid, "remote one", from_remote=True)
+    # Remote writes (#386): stamped `remote`, no review event. A rejection
+    # left by the retired review flow (or replicated from an older peer) is
+    # seeded so the backfill enumerator replays one.
+    decisions.record_decision(db_session, scope, sid, "remote one", from_remote=True)
     r2 = decisions.record_decision(db_session, scope, sid, "remote two", from_remote=True)
-    decisions.confirm_remote_decision(db_session, r1["id"])
-    decisions.reject_remote_decision(db_session, r2["id"], "not mine")
+    decisions.merge_remote_review(
+        db_session, uuid.UUID(r2["id"]), decisions.REVIEW_REJECTED, note="not mine"
+    )
 
     # Shadow graph — every write verb.
     shadow.create_branch(db_session, scope, sid, "line-a", "notes v0")
@@ -175,7 +178,11 @@ def test_full_write_surface_emits_every_registry_event_type(db_session):
     vocabulary and includes scope/memory events governance never emits."""
     _drive_full_write_surface(db_session)
     emitted = {r.event_type for r in _outbox(db_session)}
-    assert emitted == set(GOVERNANCE_EVENT_TYPES)
+    # The retired review event (#386) is emitted only by the backfill
+    # enumerator now; a live write never emits it.
+    assert emitted == set(GOVERNANCE_EVENT_TYPES) - replication_stream.RETIRED_LIVE_EVENT_TYPES
+    backfilled = {t for t, _p in replication_stream.enumerate_backfill(db_session)}
+    assert replication_stream.RETIRED_LIVE_EVENT_TYPES <= backfilled
     # …and the stream stayed contiguous through all of it.
     assert [r.seq for r in _outbox(db_session)] == list(
         range(1, len(_outbox(db_session)) + 1)
@@ -312,6 +319,10 @@ def test_full_write_surface_payload_keys_match_declared(db_session):
     driven: dict[str, list[dict]] = {}
     for row in _outbox(db_session):
         driven.setdefault(row.event_type, []).append(row.payload["payload"])
+    # The retired review event (#386) comes only from the backfill path.
+    for event_type, payload in replication_stream.enumerate_backfill(db_session):
+        if event_type in replication_stream.RETIRED_LIVE_EVENT_TYPES:
+            driven.setdefault(event_type, []).append(payload)
     errors = check_emitted_payloads(replication_stream.KEY_INVENTORY, driven)
     assert not errors, "\n".join(errors)
 

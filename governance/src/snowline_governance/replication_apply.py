@@ -69,6 +69,7 @@ from snowline_plugin_sdk.replication.models import (
     ReplicationOutboxRow,
     ReplicationSubscription,
 )
+from snowline_plugin_sdk.write_source import SOURCE_REMOTE, source_from_payload
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -100,6 +101,7 @@ from snowline_governance.models import (
     ArtifactVersion,
     Decision,
     LwwRegister,
+    RemoteDecisionReview,
     ShadowBranch,
     ShadowConversationEvent,
     ShadowNode,
@@ -389,6 +391,7 @@ def _apply_decision(session, client, envelope: dict) -> None:
             )
         )
         session.flush()
+        _apply_source(session, session.get(Decision, decision_id), p)
         created = True
     if is_backfill_envelope(envelope) and not created:
         # §7.1: on a union, a UUID no-op (the peer already had the row —
@@ -397,6 +400,22 @@ def _apply_decision(session, client, envelope: dict) -> None:
         # live mechanism keeps re-deriving flags on replay by design.
         return
     _detect_concurrent_siblings(session, client, envelope)
+
+
+def _apply_source(session, row: Decision, p: dict) -> None:
+    """The #386 source mark of a newly applied decision. Read ONLY on presence
+    (N-1 skew, decision 54447516): a peer on the older code sends no `source`,
+    and its decision then reads "not recorded" - unless a review row for it
+    already arrived, which means it was written through the remote surface."""
+    if "source" in p:
+        kind, run_id = source_from_payload(p["source"])
+    elif session.get(RemoteDecisionReview, row.id) is not None:
+        kind, run_id = SOURCE_REMOTE, None
+    else:
+        return
+    row.source_kind = kind
+    row.source_run_id = run_id
+    session.flush()
 
 
 def _apply_marked_compatible(session, client, envelope: dict) -> None:
@@ -418,8 +437,10 @@ def _apply_marked_compatible(session, client, envelope: dict) -> None:
 
 
 def _apply_remote_review(session, client, envelope: dict) -> None:
-    """The owner-review state of a remote-recorded decision (Snowline#341).
-    Order-independent monotone merge - see `decisions.merge_remote_review`."""
+    """A decision's remote-review state (Snowline#341), from a peer on the
+    pre-#386 code or a backfill of rejected rows: rejections are stored, the
+    other states only mark the decision `remote` - see
+    `decisions.merge_remote_review`."""
     from snowline_governance import decisions
 
     p = envelope["payload"]

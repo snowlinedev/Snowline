@@ -110,6 +110,31 @@ def migrated_db() -> str:
 
 
 @pytest.fixture()
+def scratch_migrations():
+    """`(alembic_config, engine)` on an EMPTY scratch database of its own, for
+    a test that walks one migration up and down over seeded data."""
+    if not _postgres_reachable():
+        pytest.skip("Postgres not reachable — migration test skipped")
+    url = (
+        sa.make_url(TEST_DB_URL)
+        .set(database=f"{_db_name(TEST_DB_URL)}_scratch")
+        .render_as_string(hide_password=False)
+    )
+    drop_database(url)
+    create_database(url)
+    prev = os.environ.get("SNOWLINE_MEMORY_DATABASE_URL")
+    os.environ["SNOWLINE_MEMORY_DATABASE_URL"] = url
+    engine = sa.create_engine(url, future=True)
+    try:
+        yield alembic_config(), engine
+    finally:
+        engine.dispose()
+        if prev is not None:
+            os.environ["SNOWLINE_MEMORY_DATABASE_URL"] = prev
+        drop_database(url)
+
+
+@pytest.fixture()
 def clean_db(migrated_db):
     """Truncate the memories table before each test (so writes a test makes are
     visible across the separate sessions a tool opens — mirroring production)."""
@@ -118,7 +143,7 @@ def clean_db(migrated_db):
     with session_scope() as s:
         s.execute(
             sa.text(
-                "TRUNCATE memories, remote_memory_reviews RESTART IDENTITY CASCADE"
+                "TRUNCATE memories RESTART IDENTITY CASCADE"
             )
         )
     yield
@@ -191,7 +216,6 @@ def memory_stores(_replication_stores) -> dict:
     the memories table (so a test's rows never leak into the next)."""
     tables = (
         "memories",
-        "remote_memory_reviews",
         "replication_subscriptions",
         "replication_outbox",
         "replication_stream_counters",

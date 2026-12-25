@@ -447,3 +447,66 @@ def test_governance_app_serves_the_backfill_open_verb(
     assert resp.status_code == 200, resp.text
     assert resp.json()["source_id"] == "mini.governance#backfill"
     assert resp.json()["enumerated"] == {"decision.recorded": 1}
+
+
+# --- the #386 source mark survives replication -----------------------------------
+
+
+def _write_each_source(inst: Instance, tag: str) -> dict:
+    slug = "acme/widget"
+    with inst.session() as s:
+        return {
+            "typed": decisions.record_decision(s, slug, inst.sid(slug), f"{tag} typed")["id"],
+            "remote": decisions.record_decision(
+                s, slug, inst.sid(slug), f"{tag} remote", from_remote=True
+            )["id"],
+            "musher": decisions.record_decision(
+                s, slug, inst.sid(slug), f"{tag} musher", source=("musher", f"{tag}-run")
+            )["id"],
+        }
+
+
+def _source_of(inst: Instance, decision_id: str):
+    with inst.session() as s:
+        return decisions.get_decision(s, decision_id)["source"]
+
+
+def test_source_mark_replicates_both_directions(hub_spoke):
+    hub, spoke = hub_spoke
+    _pair(hub, spoke)
+    from_hub = _write_each_source(hub, "hub")
+    from_spoke = _write_each_source(spoke, "spoke")
+    with spoke.session() as s:
+        sup = decisions.supersede_decision(
+            s, from_spoke["typed"], "spoke musher supersede", source=("musher", "r2")
+        )["id"]
+    _sync(hub, spoke)
+    for ids in (from_hub, from_spoke):
+        for did in [*ids.values(), sup]:
+            assert _source_of(hub, did) == _source_of(spoke, did)
+    assert _source_of(spoke, from_hub["remote"]) == {"kind": "remote", "run_id": None}
+    assert _source_of(spoke, from_hub["musher"]) == {"kind": "musher", "run_id": "hub-run"}
+    assert _source_of(hub, from_spoke["typed"]) == {"kind": "typed", "run_id": None}
+    assert _source_of(hub, sup) == {"kind": "musher", "run_id": "r2"}
+    # The remote decision is in force on the peer, with no review row.
+    with spoke.session() as s:
+        listed = decisions.list_decisions(s, None, None, source="remote")
+    assert {r["id"] for r in listed["decisions"]} == {from_hub["remote"], from_spoke["remote"]}
+
+
+def test_source_mark_survives_a_cold_start_union(hub_spoke):
+    hub, spoke = hub_spoke
+    ids = _write_each_source(hub, "hub")
+    with hub.session() as s:
+        decisions.merge_remote_review(
+            s, uuid.UUID(ids["remote"]), decisions.REVIEW_REJECTED, note="no"
+        )
+    _pair(hub, spoke)
+    _union(hub, spoke)
+    for did in ids.values():
+        assert _source_of(spoke, did) == _source_of(hub, did)
+    # The rejection replicates too (backfill), so the peer hides it as well.
+    with spoke.session() as s:
+        got = decisions.get_decision(s, ids["remote"])
+        listed = decisions.list_decisions(s, None, None, source="remote")
+    assert got["rejected_remote"] is True and listed["decisions"] == []

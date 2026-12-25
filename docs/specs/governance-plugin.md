@@ -167,10 +167,10 @@ Reached from outside through the authenticated remote front
 - **Reads:** the shared read set above.
 - **One write:** `record_decision(scope, decision, rationale?, supersedes?)`,
   size-capped (`decision` ≤ 4,000 chars, `rationale` ≤ 8,000), rationale
-  marked as recorded remotely, and recorded UNCONFIRMED (a
-  `remote_decision_reviews` row) until the owner confirms or rejects it from
-  `main` (`list_unconfirmed_remote_decisions`, `confirm_remote_decision`,
-  `reject_remote_decision`; main only).
+  marked as recorded remotely, stamped `source: remote` (see "Source mark"
+  below) and in force as soon as it is recorded. There is no confirm step
+  (#386, decision `5331f8af`); the owner corrects a wrong decision the normal
+  way, by superseding it on `main`.
 - **`supersedes`** (#373, decision `5331f8af`: a remote session has the same
   authority as a typed one, and a remote supersede takes effect when
   recorded): the full id of an earlier decision this one replaces. Same
@@ -180,8 +180,8 @@ Reached from outside through the authenticated remote front
   decision has it, it is on another scope (supersession is within one scope:
   name the other decision in the rationale instead), the owner rejected it, or
   it is no longer current (a superseder that counts, see below, already
-  replaces it; the refusal names the current decision on that line). The checks, the new row, the link, the
-  review row and their outbox events are one transaction; the prior row is
+  replaces it; the refusal names the current decision on that line). The checks, the new row, the link
+  and their outbox events are one transaction; the prior row is
   locked `FOR UPDATE` before the leaf check, so of two racing remote
   supersedes of one prior exactly one lands and the other is refused as
   already superseded. (`main`'s `supersede_decision` takes no lock and keeps
@@ -189,10 +189,17 @@ Reached from outside through the authenticated remote front
 - **Result:** the usual write echo plus `replaced` (id, one-line summary,
   recorded date of the replaced decision, or null) and `nearby`: up to 5
   current decisions on the same exact scope that best full-text match the new
-  decision (id, summary, recorded date, `unconfirmed_remote` when set),
+  decision (id, summary, recorded date),
   excluding the new decision and what it replaced. `nearby` is read after the
   write commits; if that search fails the write still stands and the result
   carries `nearby_error`.
+- **Rejected decisions.** The retired review flow (work item `4a5c16d8`,
+  retired by #386) let the owner reject a remote decision. Decisions rejected
+  then stay rejected: they are rows in `remote_decision_reviews` with state
+  `rejected` (the only state left after the #386 migration), hidden from the
+  default reads, served by id with `rejected_remote` + `rejected_note`. No
+  tool writes a rejection any more; a paired instance still on the older code
+  can still send one (`decision.remote_review_set`), and it is applied.
 - **Which superseders count.** A decision counts as replacing its prior
   when the owner has not rejected it, or when it was rejected but a decision
   that counts has itself replaced it (checked all the way along the chain).
@@ -212,7 +219,40 @@ Reached from outside through the authenticated remote front
   not settle a flagged pair. With no rejected decisions it is exactly the
   plain leaf rule. Rejected decisions keep their `supersedes` link for audit.
 - **Absent by construction:** `supersede_decision`, `mark_decisions_compatible`,
-  every artifact write, the shadow writes and the owner-review tools.
+  every artifact write and the shadow writes.
+
+### Source mark (#386, decision `5331f8af`)
+Every decision records where it was written from, set once at write time on
+every write path (record, supersede, the remote record, graduation, branch
+rejection) and replicated with the decision:
+
+- `typed`: an operator session on `main`;
+- `remote`: the `remote` surface (always; a Musher header is ignored there);
+- `musher`: a write on `main` whose MCP request carried
+  `X-Snowline-Musher-Run: <run id>` (1-100 characters of `[A-Za-z0-9._:-]`;
+  an invalid value is ignored and the write is `typed`). The gateway passes
+  exactly that header through to the plugin; the plugin reads it from the MCP
+  request context (`snowline_plugin_sdk.write_source`).
+
+Read shape: `source: {"kind": ..., "run_id": ...}`, or `null` for a decision
+written before the mark existed (not recorded; old rows are not backfilled as
+typed, except that the #386 migration marks every decision the review flow
+knew about as `remote`). It appears on `get_decision`, `list_decisions` rows,
+`applicable_decisions` rows, decision hits of `governance_corpus_search`, and
+the write results. It is provenance only: no read discounts a decision
+because of its source.
+
+`list_decisions` lists across every scope when `scope` is left out, which
+then needs `source` and/or `since` (ISO date or time; `recorded_at >=`), and
+pages with `limit`/`offset`/`next_offset`: "everything remote or Musher wrote
+since T" is `list_decisions(source="remote", since=T)` and the same with
+`musher`.
+
+Replication: `decision.recorded` / `decision.superseded` carry `source` as a
+widened key (decision `54447516`), read only on presence; a peer on the older
+code ignores it, and its own decisions arrive with the source not recorded
+(then `remote` if its review event for that decision arrives). Deploy:
+Existing rows converge whichever side migrates first, but a record written on an upgraded side while the other side is still on the old version keeps its mark only on the upgraded side: the older side drops the key, and the record is never re-sent. So upgrade both sides together.
 
 ## 6. Behaviors (the functional contract)
 
