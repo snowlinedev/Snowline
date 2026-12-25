@@ -1262,7 +1262,7 @@ def build_remote_surface(
         If this decision REPLACES an earlier decision on the same scope, pass
         the earlier decision's id as `supersedes`. The earlier one stops being
         current straight away, and the new one is linked to it. Use the full
-        id (36 characters). To find it: the `nearby` list in an earlier
+        id, not a short prefix. To find it: the `nearby` list in an earlier
         result of this tool, `list_decisions`, `applicable_decisions`, or
         `governance_corpus_search`. Leave `supersedes` out when nothing is
         being replaced.
@@ -1270,8 +1270,8 @@ def build_remote_surface(
         If `supersedes` cannot be used, the call is refused, the reason is
         given, and NOTHING is stored, so you can fix it and try again: the id
         is not a full id, no decision has it, it was already replaced by a
-        newer decision (the message names that one; replace it instead if
-        that is what you mean), the owner rejected it, or it is on another
+        newer decision (the message names the current one; replace that
+        instead if that is what you mean), the owner rejected it, or it is on another
         scope. Replacing works only within one scope; for a decision on
         another scope, record without `supersedes` and name that decision in
         the rationale.

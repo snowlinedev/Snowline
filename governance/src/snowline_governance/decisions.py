@@ -29,7 +29,7 @@ import re
 import uuid
 
 from sqlalchemy import and_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from snowline_governance import branching, concurrence, replication, replication_stream
 from snowline_governance.contract import (
@@ -159,19 +159,66 @@ def rejected_ids_subquery():
     )
 
 
+def void_superseder_ids_subquery():
+    """The ids of REJECTED decisions that do not count as superseding
+    anything (#373). The rule: a decision counts as replacing its prior when
+    it is not rejected, OR when it is rejected but is itself superseded by a
+    decision that counts (recursively). So rejecting a remote decision at the
+    END of a chain makes its prior current again, while rejecting one in the
+    MIDDLE of a chain (A <- B <- C, B rejected) keeps A replaced and C current.
+
+    SQL shape (uncorrelated; empty and cheap when nothing is rejected):
+
+        WITH RECURSIVE counting(id) AS (
+            -- rejected decisions with a non-rejected successor
+            SELECT s.supersedes_id FROM decisions s
+             WHERE s.id NOT IN (rejected) AND s.supersedes_id IN (rejected)
+            UNION
+            -- rejected decisions with a successor that counts
+            SELECT s.supersedes_id FROM decisions s JOIN counting c ON s.id = c.id
+             WHERE s.supersedes_id IN (rejected)
+        )
+        SELECT decision_id FROM remote_decision_reviews
+         WHERE state = 'rejected' AND decision_id NOT IN (SELECT id FROM counting)
+    """
+    rej = rejected_ids_subquery()
+    base_s = aliased(Decision)
+    counting = (
+        select(base_s.supersedes_id.label("id"))
+        .where(base_s.id.not_in(rej), base_s.supersedes_id.in_(rej))
+        .cte("counting_rejected", recursive=True)
+    )
+    step_s = aliased(Decision)
+    counting = counting.union(
+        select(step_s.supersedes_id)
+        .join(counting, step_s.id == counting.c.id)
+        .where(step_s.supersedes_id.in_(rej))
+    )
+    return select(RemoteDecisionReview.decision_id).where(
+        RemoteDecisionReview.state == REVIEW_REJECTED,
+        RemoteDecisionReview.decision_id.not_in(select(counting.c.id)),
+    )
+
+
+def counts_as_superseder():
+    """WHERE condition on `Decision`: this row counts as replacing its prior
+    (see `void_superseder_ids_subquery`)."""
+    return Decision.id.not_in(void_superseder_ids_subquery())
+
+
 def current_leaf_filter(scope_filter):
-    """The decision LEAF filter that ignores rejected remote superseders: a
-    decision is current when nothing supersedes it, or when everything that
-    supersedes it is a remote decision the owner rejected (#373). So rejecting
-    a remote decision that superseded another restores the prior as the
-    current leaf, instead of leaving the chain with no current decision.
+    """The decision LEAF filter under the #373 rule: a decision is current
+    when nothing that COUNTS supersedes it (`void_superseder_ids_subquery`).
+    Rejecting the last remote decision of a chain restores its prior as the
+    current leaf; rejecting one in the middle of a chain changes nothing
+    current.
 
     `scope_filter` constrains the superseder sub-select exactly as in
     `branching.leaf_filter` (supersession is intra-scope)."""
     return branching.leaf_filter(
         Decision.id,
         Decision.supersedes_id,
-        and_(scope_filter, Decision.id.not_in(rejected_ids_subquery())),
+        and_(scope_filter, counts_as_superseder()),
     )
 
 
@@ -606,10 +653,12 @@ def remote_supersede_decision(
     ONE transaction. Any refusal raises `SupersedeRefusedError` before a row
     is written; the caller's `session_scope` rolls back, so nothing is stored.
 
-    Checks: the id is a full decision id (the main surface does not resolve
+    Checks: the id is a full decision id (any spelling `uuid.UUID` accepts;
+    the main surface does not resolve
     short prefixes, so neither does this); the prior exists; it is on the
     same scope (`scope_id`) as the new decision; it was not rejected by the
-    owner; and it is a CURRENT leaf (nothing un-rejected supersedes it).
+    owner; and it is a CURRENT leaf (nothing that counts supersedes it, the
+    same rule the reads use: `current_leaf_filter`).
 
     Race: the prior row is locked `FOR UPDATE` before the leaf check, so two
     remote calls superseding the same prior serialize; the second re-reads
@@ -626,7 +675,7 @@ def remote_supersede_decision(
     except (ValueError, AttributeError):
         raise SupersedeRefusedError(
             f"Nothing was stored: supersedes={prior_decision_id!r} is not a "
-            "full decision id. Pass the whole id, 36 characters like "
+            "full decision id. Pass the whole id, like "
             "'3f1c2a9e-0b7d-4c55-9a51-2e8f6d4b7c10'; a short prefix is not "
             f"accepted. {_FIND_THE_ID}"
         ) from None
@@ -654,26 +703,38 @@ def remote_supersede_decision(
             "and is not a current decision, so there is nothing to replace. "
             "Record this decision without `supersedes`."
         )
-    superseder = session.scalars(
-        select(Decision)
-        .where(
-            Decision.supersedes_id == prior.id,
-            Decision.id.not_in(rejected_ids_subquery()),
-        )
-        .order_by(Decision.recorded_at.desc(), Decision.id.desc())
-    ).first()
+    superseder = _counting_successor(session, prior.id)
     if superseder is not None:
+        # Name the CURRENT decision on that line (follow the successors that
+        # count), which is what the session should replace instead.
+        head, seen = superseder, {prior.id}
+        while head.id not in seen:
+            seen.add(head.id)
+            nxt = _counting_successor(session, head.id)
+            if nxt is None:
+                break
+            head = nxt
         raise SupersedeRefusedError(
-            f"Nothing was stored: decision {raw!r} is already superseded by "
-            f"{superseder.id} ({_decision_summary(superseder.decision)!r}), so "
-            "it is no longer current. If this decision replaces that newer "
-            "one, pass its id in `supersedes` instead."
+            f"Nothing was stored: decision {raw!r} is already superseded, so "
+            f"it is no longer current. The current decision on that line is "
+            f"{head.id} ({_decision_summary(head.decision)!r}). If this "
+            "decision replaces that one, pass its id in `supersedes` instead."
         )
     out = supersede_decision(
         session, str(prior.id), decision, rationale, from_remote=True
     )
     out["replaced"] = decision_brief(prior)
     return out
+
+
+def _counting_successor(session: Session, decision_id: uuid.UUID) -> Decision | None:
+    """The newest decision that supersedes `decision_id` AND counts (#373),
+    id-tiebroken like `get_decision`'s `superseded_by`; None if none."""
+    return session.scalars(
+        select(Decision)
+        .where(Decision.supersedes_id == decision_id, counts_as_superseder())
+        .order_by(Decision.recorded_at.desc(), Decision.id.desc())
+    ).first()
 
 
 def mark_decisions_compatible(
@@ -766,13 +827,10 @@ def get_decision(session: Session, decision_id: str) -> dict:
     # a §6 partition race), so the scalar pick must be deterministic — the
     # NEWEST superseder, id-tiebroken — or converged stores would answer
     # differently. `concurrent_with` below is where a competing pair surfaces.
-    # A rejected remote superseder does not replace anything (#373).
+    # Only a superseder that counts replaces anything (#373).
     superseded_by = session.scalars(
         select(Decision.id)
-        .where(
-            Decision.supersedes_id == d.id,
-            Decision.id.not_in(rejected_ids_subquery()),
-        )
+        .where(Decision.supersedes_id == d.id, counts_as_superseder())
         .order_by(Decision.recorded_at.desc(), Decision.id.desc())
     ).first()
     row = {
@@ -857,7 +915,7 @@ def list_decisions(
             .where(
                 Decision.scope_id == sid,
                 Decision.supersedes_id.is_not(None),
-                Decision.id.not_in(rejected_ids_subquery()),
+                counts_as_superseder(),
             )
             .order_by(Decision.recorded_at, Decision.id)
         ):

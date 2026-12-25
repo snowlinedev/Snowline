@@ -426,3 +426,158 @@ def test_main_supersede_still_allows_a_branch(db_session, client):
     with session_scope() as s:
         decisions.supersede_decision(s, prior, "v2b")
     assert len(_current_ids(db_session, client)) == 2
+
+
+# --- the full "counts as a superseder" rule (#373 review) --------------------
+
+
+def _reject(client, decision_id):
+    surface = build_main_surface(scope_client=client)
+    anyio.run(surface.call_tool, "reject_remote_decision",
+              {"decision_id": decision_id, "reason": "no"})
+
+
+def _confirm(client, decision_id):
+    surface = build_main_surface(scope_client=client)
+    anyio.run(surface.call_tool, "confirm_remote_decision",
+              {"decision_id": decision_id})
+
+
+def _get(client, decision_id) -> dict:
+    surface = build_main_surface(scope_client=client)
+    return _result(anyio.run(surface.call_tool, "get_decision",
+                             {"decision_id": decision_id}))
+
+
+@pytest.mark.parametrize("confirm_c", [False, True])
+def test_rejecting_the_middle_of_a_chain_keeps_the_prior_replaced(
+    db_session, remote, client, confirm_c
+):
+    a = _main_record(client, "Widgets use REST")
+    b = _record(remote, decision="Widgets use gRPC", supersedes=a)
+    c = _record(remote, decision="Widgets use gRPC with TLS", supersedes=b["id"])
+    if confirm_c:
+        _confirm(client, c["id"])
+    _reject(client, b["id"])
+    db_session.expire_all()
+
+    # A stays replaced; only C is current, on every read.
+    assert _current_ids(db_session, client) == {c["id"]}
+    app = decisions.applicable_decisions(db_session, "acme/widget", client)
+    assert [r["id"] for r in app["decisions"]] == [c["id"]]
+    hits = search.corpus_search(db_session, "widgets")["results"]
+    assert [h["id"] for h in hits] == [c["id"]]
+    assert _get(client, a)["superseded_by"] == b["id"]
+    got_b = _get(client, b["id"])
+    assert got_b["rejected_remote"] is True
+    assert got_b["superseded_by"] == c["id"]
+
+    # A cannot be superseded again; the refusal names the current one (C).
+    msg = _refused(db_session, remote, "already superseded",
+                   decision="Widgets use SOAP", supersedes=a)
+    assert c["id"] in msg
+    # Nor can the rejected B.
+    _refused(db_session, remote, "rejected by the owner",
+             decision="Widgets use SOAP", supersedes=b["id"])
+
+
+def test_rejecting_the_last_of_a_chain_after_the_middle_restores_a(
+    db_session, remote, client
+):
+    a = _main_record(client, "Widgets use REST")
+    b = _record(remote, decision="Widgets use gRPC", supersedes=a)
+    c = _record(remote, decision="Widgets use gRPC with TLS", supersedes=b["id"])
+    _reject(client, b["id"])
+    _reject(client, c["id"])
+    db_session.expire_all()
+    # Neither B nor C counts any more: A is current again.
+    assert _current_ids(db_session, client) == {a}
+    assert _get(client, a)["superseded_by"] is None
+    assert _get(client, b["id"])["superseded_by"] is None
+    again = _record(remote, decision="Widgets use GraphQL", supersedes=a)
+    assert _current_ids(db_session, client) == {again["id"]}
+
+
+def test_a_long_chain_of_rejections_counts_through_to_a_standing_head(
+    db_session, remote, client
+):
+    """A <- B <- C <- D with B and C rejected and D standing: A stays
+    replaced (the recursion reaches D)."""
+    a = _main_record(client, "v1")
+    b = _record(remote, decision="v2", supersedes=a)
+    c = _record(remote, decision="v3", supersedes=b["id"])
+    d = _record(remote, decision="v4", supersedes=c["id"])
+    _reject(client, c["id"])
+    _reject(client, b["id"])
+    db_session.expire_all()
+    assert _current_ids(db_session, client) == {d["id"]}
+    _reject(client, d["id"])
+    db_session.expire_all()
+    assert _current_ids(db_session, client) == {a}
+
+
+def test_a_rejected_superseder_does_not_settle_a_concurrent_pair(
+    db_session, remote, client
+):
+    from snowline_governance import concurrence
+
+    p = _main_record(client, "take A")
+    q = _main_record(client, "take B")
+    with session_scope() as s:
+        concurrence.flag_pair(s, uuid.UUID(p), uuid.UUID(q))
+    main = build_main_surface(scope_client=client)
+
+    def open_pairs():
+        return _result(anyio.run(main.call_tool, "unreconciled_decisions", {}))[
+            "items_total"
+        ]
+
+    assert open_pairs() == 1
+    r = _record(remote, decision="take A, refined", supersedes=p)
+    assert open_pairs() == 0
+    assert _get(client, p)["concurrent_with"] == []
+    _reject(client, r["id"])
+    # The reject brings the real conflict back.
+    assert open_pairs() == 1
+    assert [x["id"] for x in _get(client, p)["concurrent_with"]] == [q]
+
+
+def test_reads_unchanged_when_nothing_is_rejected(db_session, client):
+    """With no rejected rows the #373 rule is exactly the plain leaf filter:
+    chains, branches and remote-but-unrejected superseders read as before."""
+    from snowline_governance import branching
+    from sqlalchemy import true
+
+    remote = build_remote_surface(scope_client=client)
+    a = _main_record(client, "v1")
+    with session_scope() as s:
+        b = decisions.supersede_decision(s, a, "v2")["id"]
+    with session_scope() as s:
+        decisions.supersede_decision(s, b, "v3 left")
+        decisions.supersede_decision(s, b, "v3 right")
+    r = _record(remote, decision="remote standalone")
+    _record(remote, decision="remote over it", supersedes=r["id"])
+    _main_record(client, "elsewhere", scope="acme")
+    db_session.expire_all()
+
+    plain = set(db_session.scalars(select(Decision.id).where(
+        branching.leaf_filter(Decision.id, Decision.supersedes_id, true())
+    )))
+    ruled = set(db_session.scalars(select(Decision.id).where(
+        decisions.current_leaf_filter(true())
+    )))
+    assert plain == ruled and len(ruled) == 4
+    assert list(db_session.scalars(decisions.void_superseder_ids_subquery())) == []
+    for d in db_session.scalars(select(Decision)):
+        succ = db_session.scalars(
+            select(Decision.id).where(Decision.supersedes_id == d.id)
+            .order_by(Decision.recorded_at.desc(), Decision.id.desc())
+        ).first()
+        got = decisions.get_decision(db_session, str(d.id))
+        assert got["superseded_by"] == (str(succ) if succ else None)
+
+
+def test_other_full_id_spellings_are_accepted(db_session, remote, client):
+    prior = _main_record(client, "the prior")
+    out = _record(remote, decision="new", supersedes=prior.upper().replace("-", ""))
+    assert out["replaced"]["id"] == prior

@@ -176,11 +176,11 @@ Reached from outside through the authenticated remote front
   recorded): the full id of an earlier decision this one replaces. Same
   supersession and replication events as `supersede_decision`. Checked at
   record time, and refused with the reason while storing nothing, when the id
-  is not a full UUID (short prefixes are not resolved, as on `main`), no
+  is not a full decision id (any UUID spelling) (short prefixes are not resolved, as on `main`), no
   decision has it, it is on another scope (supersession is within one scope:
   name the other decision in the rationale instead), the owner rejected it, or
-  it is no longer current (something un-rejected already supersedes it; the
-  refusal names the newer decision). The checks, the new row, the link, the
+  it is no longer current (a superseder that counts, see below, already
+  replaces it; the refusal names the current decision on that line). The checks, the new row, the link, the
   review row and their outbox events are one transaction; the prior row is
   locked `FOR UPDATE` before the leaf check, so of two racing remote
   supersedes of one prior exactly one lands and the other is refused as
@@ -193,10 +193,24 @@ Reached from outside through the authenticated remote front
   excluding the new decision and what it replaced. `nearby` is read after the
   write commits; if that search fails the write still stands and the result
   carries `nearby_error`.
-- **Rejecting a superseding remote decision** makes the prior current again:
-  a rejected remote decision never counts as a superseder in any read (leaf
-  filter, `superseded_by`, search), and the prior can be superseded anew. The
-  rejected decision keeps its `supersedes` link for audit, served by id.
+- **Which superseders count.** A decision counts as replacing its prior
+  when the owner has not rejected it, or when it was rejected but a decision
+  that counts has itself replaced it (checked all the way along the chain).
+  A rejected decision with nothing standing after it replaces nothing. So:
+  - rejecting the LAST decision of a chain makes its prior current again,
+    and that prior can be superseded anew;
+  - rejecting one in the MIDDLE (A <- B <- C, B rejected) changes nothing
+    current: A stays replaced (`superseded_by` still names B), C is the only
+    current decision, and B reads by id as rejected and superseded by C;
+  - if C is then rejected too, neither B nor C counts and A is current again.
+
+  The same rule drives every read (the leaf filter behind `list_decisions`,
+  `applicable_decisions` and search; `superseded_by`), the remote
+  "still current?" check (whose refusal names the current decision on that
+  line), and concurrent-pair settlement (`concurrent_with`,
+  `unreconciled_decisions`): a rejected superseder that does not count does
+  not settle a flagged pair. With no rejected decisions it is exactly the
+  plain leaf rule. Rejected decisions keep their `supersedes` link for audit.
 - **Absent by construction:** `supersede_decision`, `mark_decisions_compatible`,
   every artifact write, the shadow writes and the owner-review tools.
 

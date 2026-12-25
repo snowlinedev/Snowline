@@ -99,9 +99,16 @@ def _superseded_ids(session: Session, ids: set[uuid.UUID]) -> set[uuid.UUID]:
     them) — the derived "reconciled" signal."""
     if not ids:
         return set()
+    # Deferred: `decisions` imports this module. Only a superseder that COUNTS
+    # settles a pair (#373): a rejected remote decision with no standing
+    # successor of its own does not.
+    from snowline_governance.decisions import counts_as_superseder
+
     return set(
         session.scalars(
-            select(Decision.supersedes_id).where(Decision.supersedes_id.in_(ids))
+            select(Decision.supersedes_id).where(
+                Decision.supersedes_id.in_(ids), counts_as_superseder()
+            )
         )
     )
 
