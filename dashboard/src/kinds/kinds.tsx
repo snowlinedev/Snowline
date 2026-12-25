@@ -607,14 +607,66 @@ export function Thread(props: {
 
 /* ---- kind: document -------------------------------------------------------
  * A rendered markdown document with a title and optional metadata (e.g.
- * branch narrative notes). */
+ * branch narrative notes), plus an optional append-only `notes` list (e.g.
+ * notes added to a pm work item after the fact, ui-shell.md §4.2).
+ *
+ * Note bodies are PLAIN TEXT, never markdown and never HTML: each body is one
+ * React text child (escaped by construction) in a `white-space: pre-wrap`
+ * block, so the author's line breaks and indentation survive and a `#` or a
+ * `<b>` is shown literally. An absent or empty `notes` renders nothing, which
+ * is what a plugin that predates the field gets. */
 
-export function Document(props: { title: string; markdown: string; meta?: ReactNode }) {
+export type DocumentNote = { id?: string; author?: string | null; at: string; body: string };
+
+function DocumentNotes(props: { notes: DocumentNote[]; total?: number }) {
+  const headingId = useId();
+  const shown = props.notes.length;
+  const older = props.total != null && props.total > shown ? props.total : null;
+  return (
+    <section className="document-notes" aria-labelledby={headingId}>
+      {/* h3: the Document title is the h2 (heading-order). */}
+      <h3 id={headingId} className="document-notes-title">
+        Notes
+      </h3>
+      {older != null && (
+        <p className="document-notes-count meta">
+          Showing the newest {shown} of {older} notes.
+        </p>
+      )}
+      <ol className="document-notes-list">
+        {props.notes.map((note, i) => (
+          <li key={note.id ?? i} className="document-note">
+            <div className="document-note-header">
+              <span className="document-note-author">
+                {note.author != null && note.author !== "" ? note.author : "No author given"}
+              </span>
+              <time className="document-note-at" dateTime={note.at}>
+                {note.at}
+              </time>
+            </div>
+            <p className="document-note-body">{note.body}</p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+export function Document(props: {
+  title: string;
+  markdown: string;
+  meta?: ReactNode;
+  notes?: DocumentNote[];
+  notesTotal?: number;
+}) {
   return (
     <div className="document">
       <h2 className="document-title">{props.title}</h2>
       {props.meta != null && <div className="document-meta meta">{props.meta}</div>}
       <Markdown text={props.markdown} />
+      {props.notes != null && props.notes.length > 0 && (
+        <DocumentNotes notes={props.notes} total={props.notesTotal} />
+      )}
     </div>
   );
 }
@@ -1280,7 +1332,32 @@ function validateDocumentData(d: unknown) {
   if (!isRecord(d) || typeof d.title !== "string" || typeof d.markdown !== "string") {
     return null;
   }
-  return d as { title: string; markdown: string; meta?: ReactNode };
+  // `notes` / `notes_total` are optional (ui-shell.md §4.2): ABSENT means no
+  // notes — what a plugin that predates them sends. PRESENT but wrong-shaped
+  // fails visible, like every other kind's optional fields, rather than being
+  // coerced into something the renderer would crash on.
+  if (d.notes !== undefined) {
+    if (!Array.isArray(d.notes)) return null;
+    for (const n of d.notes) {
+      if (
+        !isRecord(n) ||
+        typeof n.body !== "string" ||
+        typeof n.at !== "string" ||
+        (n.author !== undefined && n.author !== null && typeof n.author !== "string") ||
+        (n.id !== undefined && typeof n.id !== "string")
+      ) {
+        return null;
+      }
+    }
+  }
+  if (d.notes_total !== undefined && typeof d.notes_total !== "number") return null;
+  return d as {
+    title: string;
+    markdown: string;
+    meta?: ReactNode;
+    notes?: DocumentNote[];
+    notes_total?: number;
+  };
 }
 
 /** Minimal, recursive shape check (§4.2a fail-visible): `nodes` must be an
@@ -1540,7 +1617,15 @@ export function RegisteredKind(props: {
     case "document": {
       const v = validateDocumentData(data);
       if (!v) return malformed;
-      return <Document title={v.title} markdown={v.markdown} meta={v.meta} />;
+      return (
+        <Document
+          title={v.title}
+          markdown={v.markdown}
+          meta={v.meta}
+          notes={v.notes}
+          notesTotal={v.notes_total}
+        />
+      );
     }
     case "board": {
       const v = validateBoardData(data);

@@ -136,7 +136,7 @@ internally — the platform eats its own vocabulary.
 |---|---|---|
 | `table` | `{ columns: [{ key, label, kind? }], rows: [{ cells, href? }], empty? }` | column `kind` hints (text/chip/time/actor); row `href` targets shell routes |
 | `thread` | `{ title, meta, nodes: [{ author, kind, markdown, at, citations: [...] }] }` | the shadow discussion view: ordered authored markdown nodes with metadata |
-| `document` | `{ title, markdown, meta? }` | rendered markdown (e.g. branch narrative notes) |
+| `document` | `{ title, markdown, meta?, notes?, notes_total? }` | rendered markdown (e.g. branch narrative notes), plus an optional append-only `notes` list (see below) |
 | `board` | `{ nodes: [BoardNode...], group_by?, facets?, drawer?, empty? }` (§4.2a) | hierarchical, collapsible, read-only tree — specified for the pm roadmap (`roadmap-board.md`, snowline-pm repo) |
 
 Any page kind's response may additionally carry a top-level `page_title`
@@ -152,6 +152,36 @@ line, rendered as a plain paragraph (not a heading) directly under the page
 title in secondary text, e.g. a milestone's type summary. It is shown once the
 data loads; absent, non-string or blank means nothing is rendered. Additive
 and optional, like `page_title`.
+
+#### Document notes (`notes`)
+
+A `document` response may carry an additive, optional `notes` array: notes
+appended to the document's subject after the fact, e.g. a pm work item's
+delivery evidence added once it was done (snowline-pm#261).
+
+```json
+"notes": [
+  { "id": "…", "author": "session-7", "at": "2026-12-20T10:00:00+00:00",
+    "body": "Delivered in #12.\nValidated on device." }
+],
+"notes_total": 3
+```
+
+- **Shape:** each note is `{ at, body, author?, id? }`; `at` and `body` are
+  strings, `author` a string or null, `id` a string. `notes_total` is an
+  optional number: how many notes the subject has in all.
+- **Rendering:** read-only, in payload order (the plugin sends oldest first),
+  under the markdown body, as a region labelled by an `h3` "Notes" (the
+  document title is the `h2`). Each note shows its author ("No author given"
+  when null) and its `at` in a `<time>`. The body is **plain text**, never
+  markdown or HTML: line breaks and indentation are kept (`pre-wrap`), and
+  long tokens wrap. When `notes_total` exceeds the notes sent, the shell says
+  "Showing the newest N of M notes."
+- **Absent = unchanged:** a missing or empty `notes` renders the document
+  exactly as before (what a plugin that predates the field sends). A present
+  but malformed `notes` or `notes_total` renders the fail-visible
+  malformed-data card, like every other kind's optional fields.
+- No write path: there is no add-note form in the shell.
 
 #### Page sections (`sections`)
 

@@ -37,6 +37,9 @@ const PAGES = [
   "/governance/shadow/main-plan-x",
   // ui-shell.md §4.2 `sections`: two extra table sections (one empty-state).
   "/governance/sectioned",
+  // ui-shell.md §4.2 `document` with append-only `notes`: the labelled
+  // notes region, its h3 under the document's h2, and the <time> stamps.
+  "/governance/item-notes",
   // The registered `board` page (ui-shell.md §4.2a): audits the collapse
   // controls (real aria-expanded buttons), the group-by / facet toggles
   // (aria-pressed, labelled), and the badges (never color-only) — all through
