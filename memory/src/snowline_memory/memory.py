@@ -553,13 +553,18 @@ def remember(
 
 def _apply_legacy_review(session: Session, *, name: str, state: str, at: datetime) -> None:
     """A `memory.remote_review_set` from a peer on the pre-#386 code. The
-    review flow is gone, so nothing is stored; the event does say the memory
-    was saved through the remote surface, so its source is set to `remote`
-    when the latest write's source is not recorded and the review is not
-    older than that write (an older review describes a value since
-    replaced). Unknown states raise, so a newer vocabulary parks loudly."""
+    review flow is gone, so nothing is stored. Only an `unconfirmed` event
+    says something about the value: it is written right after a remote save,
+    on that save's clock, so when it is not older than the latest write and
+    that write's source is not recorded, the memory is marked `remote`. A
+    `confirmed` event carries the CONFIRM time, which can be later than an
+    unrelated typed upsert made after the remote save (save T1, typed upsert
+    T2, confirm T3), so it is ignored. Unknown states raise, so a newer
+    vocabulary parks loudly."""
     if state not in _REVIEW_STATES:
         raise ValueError(f"unknown remote review state {state!r}")
+    if state != REVIEW_UNCONFIRMED:
+        return
     m = session.scalar(select(Memory).where(Memory.name == name))
     if m is None or m.forgotten or m.source_kind is not None:
         return

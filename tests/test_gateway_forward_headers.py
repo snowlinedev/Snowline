@@ -14,6 +14,7 @@ import json
 
 import anyio
 import httpx
+import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp import FastMCP
@@ -69,7 +70,9 @@ def _probe_plugin() -> FastMCP:
     return mcp
 
 
-async def _call_through_gateway(headers: dict[str, str], tool: str) -> dict:
+async def _call_through_gateway(
+    headers: dict, tool: str, surface: str = "main"
+) -> dict:
     plugin = _probe_plugin()
     plugin_app = plugin.streamable_http_app()
     connector = StreamableHttpConnector(
@@ -77,7 +80,7 @@ async def _call_through_gateway(headers: dict[str, str], tool: str) -> dict:
     )
     reg = PluginRegistry()
     reg.upsert(
-        PluginManifest(name="probe", base_url="http://probe", surfaces={"/mcp": "main"})
+        PluginManifest(name="probe", base_url="http://probe", surfaces={"/mcp": surface})
     )
     app = create_app(
         resolver=TrustResolver([_AlwaysTrust()]),
@@ -94,8 +97,9 @@ async def _call_through_gateway(headers: dict[str, str], tool: str) -> dict:
                 follow_redirects=True,
                 headers=headers,
             ) as http_client:
+                route = "/mcp" if surface == "main" else f"/{surface}/mcp"
                 async with streamable_http_client(
-                    "http://platform/mcp", http_client=http_client
+                    f"http://platform{route}", http_client=http_client
                 ) as (read, write, _sid):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
@@ -131,12 +135,25 @@ def test_no_header_is_typed():
     assert out["kind"] == "typed" and out["run_id"] is None and out["raw"] is None
 
 
-def test_invalid_header_is_typed_without_error():
+@pytest.mark.parametrize(
+    "value", ["bad value!", "x" * 101, b"caf\xe9", b"run-\xff\xfe"]
+)
+def test_invalid_header_is_dropped_and_the_call_succeeds_typed(value):
+    """An invalid value (spaces, over-long, non-ASCII) is dropped at the
+    gateway: the call succeeds, nothing reaches the plugin, the write is
+    typed. A non-ASCII value used to fail the whole call (it cannot be put
+    on the upstream request)."""
+    out = anyio.run(_call_through_gateway, {MUSHER_RUN_HEADER: value}, "whoami")
+    assert out == {"kind": "typed", "run_id": None, "raw": None, "other": None}
+
+
+def test_header_is_not_forwarded_on_a_non_main_surface():
+    """Only `main` passes the header: a public client on another surface
+    (e.g. `remote`) cannot claim a Musher run through a projected tool."""
     out = anyio.run(
-        _call_through_gateway, {MUSHER_RUN_HEADER: "bad value!" + "x" * 5}, "whoami"
+        _call_through_gateway, {MUSHER_RUN_HEADER: "run-42"}, "whoami", "shadow"
     )
-    assert out["kind"] == "typed" and out["run_id"] is None
-    assert out["raw"].startswith("bad value!")
+    assert out == {"kind": "typed", "run_id": None, "raw": None, "other": None}
 
 
 def test_forwarded_headers_empty_outside_a_call():

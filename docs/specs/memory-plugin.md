@@ -150,12 +150,17 @@ whose request carried `X-Snowline-Musher-Run`, with that run id). It is part
 of the LWW register value: an upsert replaces it with the content, and it
 replicates on `memory.set` (a widened `source` key, read only on presence; a
 peer on the older code sends none, so its writes read "not recorded").
+Deploy: Existing rows converge whichever side migrates first, but a record written on an upgraded side while the other side is still on the old version keeps its mark only on the upgraded side: the older side drops the key, and the record is never re-sent. So upgrade both sides together.
 `remember`, `recall` and `list_memories` rows carry `source: {"kind",
 "run_id"}` or `null` (not recorded); the digest's one-line entries do not, to
 stay compact. Provenance only: nothing discounts a memory because of it. The
 old unconfirmed-remote review flow and its tools are gone; the
 `remote_memory_reviews` table is dropped by the #386 migration, which marks
-the memories it knew about `remote`.
+a reviewed memory `remote` only when the remote save is still its latest
+write; a reviewed memory overwritten after the remote save stays not
+recorded (its latest writer is unknown). After the migration, only an
+`unconfirmed` review event from a peer on the older code can mark a memory
+`remote`; a `confirmed` one is ignored.
 - **`forget(name)`** — delete one memory by name. Idempotent (a no-op miss
   reports `forgotten: false`).
 

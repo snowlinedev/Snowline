@@ -631,6 +631,20 @@ def test_older_peer_set_reads_not_recorded_then_its_review_marks_remote(hub_spok
     assert hub.source("door") == REMOTE
 
 
+def test_older_peer_confirm_never_marks_a_later_typed_upsert_remote(hub_spoke):
+    """Old peer: remote save at T1, typed upsert at T2, confirm at T3. The
+    confirm's clock (T3) is newer than the T2 content, but T2 was not a
+    remote write, so it must not be marked remote."""
+    hub, _spoke = hub_spoke
+    _legacy_set(hub, "note", "remote v1", _t(1))
+    _legacy_set(hub, "note", "typed v2", _t(2))
+    _legacy_review(hub, "note", "confirmed", _t(3))
+    assert hub.source("note") is None
+    # The late `unconfirmed` for the T1 save is older than T2: ignored too.
+    _legacy_review(hub, "note", "unconfirmed", _t(1) + timedelta(microseconds=5))
+    assert hub.source("note") is None
+
+
 def test_older_peer_review_never_overwrites_a_recorded_source(hub_spoke):
     hub, _spoke = hub_spoke
     hub.remember("note", "typed", _t(5))

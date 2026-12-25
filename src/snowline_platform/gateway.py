@@ -66,6 +66,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 
+from snowline_plugin_sdk.write_source import valid_run_id
+
 from snowline_platform.registry import PluginRegistry, PluginStatus
 
 log = logging.getLogger("snowline_platform.gateway")
@@ -178,8 +180,15 @@ class Upstream:
 # request onto the gateway's upstream request; nothing else is forwarded.
 # `X-Snowline-Musher-Run` is how a Musher run names itself: the plugin stamps
 # the write `musher` with that run id (`snowline_plugin_sdk.write_source`).
-# The value is passed verbatim; the plugin validates it.
+# Forwarded ONLY on the `main` surface (a public client on `remote`, or any
+# other surface, must not be able to claim a Musher run through a projected
+# main tool), and only when the value passes the same rule the plugins apply
+# (`write_source.valid_run_id`: 1-100 characters of `[A-Za-z0-9._:-]`). An
+# invalid value is dropped here, so the call still succeeds and the write is
+# stamped `typed`; a non-ASCII value could otherwise not even be put on the
+# upstream request.
 FORWARDED_REQUEST_HEADERS: tuple[str, ...] = ("x-snowline-musher-run",)
+_HEADER_VALIDATORS = {"x-snowline-musher-run": valid_run_id}
 
 # The headers to put on the upstream request for the call being routed now. Set
 # by the surface server's `tools/call` handler around `SurfaceGateway.call_tool`
@@ -196,14 +205,15 @@ def forwarded_headers() -> dict[str, str]:
     return dict(_FORWARD_HEADERS.get() or {})
 
 
-def _pick_forwarded(headers) -> dict[str, str]:
-    """The `FORWARDED_REQUEST_HEADERS` present on an incoming request's
-    headers (any mapping with `.get`), keyed by their lowercase names."""
+def _pick_forwarded(headers, surface: str = ROOT_SURFACE) -> dict[str, str]:
+    """The valid `FORWARDED_REQUEST_HEADERS` present on an incoming request's
+    headers (any mapping with `.get`), keyed by their lowercase names. Empty
+    on every surface but `main`."""
     out: dict[str, str] = {}
-    if headers is None:
+    if headers is None or surface != ROOT_SURFACE:
         return out
     for name in FORWARDED_REQUEST_HEADERS:
-        value = headers.get(name)
+        value = _HEADER_VALIDATORS[name](headers.get(name))
         if value:
             out[name] = value
     return out
@@ -909,7 +919,7 @@ def build_surface_server(
         except LookupError:  # not inside a request (direct handler call)
             request = None
         token = _FORWARD_HEADERS.set(
-            _pick_forwarded(getattr(request, "headers", None))
+            _pick_forwarded(getattr(request, "headers", None), surface)
         )
         try:
             return await gateway.call_tool(name, arguments)

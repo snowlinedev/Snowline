@@ -17,12 +17,15 @@ confirm step), then `remote_memory_reviews` is dropped (memory never had a
     latest writer is unknown;
   * every other memory keeps NULL ("not recorded"); not backfilled as typed.
 
-Safe on both instances of a pair, in either order: the review rows and the
+Existing rows converge on both instances of a pair, in either order: the review rows and the
 register clocks are replicated state, so each side derives the same marks
 from its own copy. A review event still in flight from a peer on the older
 code is applied by the new code to the same end state (it marks the memory
 `remote` only when its latest write's source is not recorded and the review
-is not older than that write). The UPDATE only fills NULLs.
+is not older than that write). The UPDATE only fills NULLs. (A NEW write on
+an upgraded instance while its peer still runs the older code keeps its mark
+only on the upgraded side, until a later write replaces it; upgrade both
+sides together.)
 
 Downgrade recreates the review table with a `confirmed` row for every live
 `remote` memory (so the older code reads it in force, unflagged) and drops

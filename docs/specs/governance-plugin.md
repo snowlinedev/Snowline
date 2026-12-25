@@ -251,7 +251,8 @@ since T" is `list_decisions(source="remote", since=T)` and the same with
 Replication: `decision.recorded` / `decision.superseded` carry `source` as a
 widened key (decision `54447516`), read only on presence; a peer on the older
 code ignores it, and its own decisions arrive with the source not recorded
-(then `remote` if its review event for that decision arrives).
+(then `remote` if its review event for that decision arrives). Deploy:
+Existing rows converge whichever side migrates first, but a record written on an upgraded side while the other side is still on the old version keeps its mark only on the upgraded side: the older side drops the key, and the record is never re-sent. So upgrade both sides together.
 
 ## 6. Behaviors (the functional contract)
 

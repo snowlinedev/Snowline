@@ -18,11 +18,14 @@ confirm step):
   * every other decision keeps `source_kind = NULL` ("not recorded"); old rows
     are NOT backfilled as typed.
 
-Safe on both instances of a pair, in either order: the review rows are
+Existing rows converge on both instances of a pair, in either order: the review rows are
 replicated state, so each side derives the same result from its own copy,
 and a review event still in flight from a peer on the older code is applied
 by the new code to the same end state (`decisions.merge_remote_review`). The
-UPDATE only fills a NULL source, so re-running it changes nothing.
+UPDATE only fills a NULL source, so re-running it changes nothing. (A NEW
+decision written on an upgraded instance while its peer still runs the older
+code keeps its mark only on the upgraded side: the older side drops the key
+and the decision is never re-sent. Upgrade both sides together.)
 
 Downgrade restores a `confirmed` review row for every `remote` decision that
 has none (so the older code reads it in force, not unconfirmed) and drops the

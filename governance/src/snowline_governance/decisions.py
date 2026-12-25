@@ -110,6 +110,9 @@ def merge_remote_review(
         a decision whose source is not recorded is marked `remote`. (On the
         older peer the decision event comes first on the same stream, so the
         row is normally present; if it is not, nothing is lost but the mark.)
+        Unlike a memory, a decision is immutable and the old code created a
+        review row only for a remote write, so even a `confirmed` event
+        (stamped with the confirm time) can only describe a remote decision.
       * a rejection, once stored, is never undone by a later state.
 
     Raises `ValueError` for an unknown state, so a newer peer's vocabulary

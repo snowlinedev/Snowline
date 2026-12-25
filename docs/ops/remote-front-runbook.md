@@ -144,9 +144,8 @@ tailnet session on `main`:
 
 The old confirm/reject tools are gone. Decisions rejected with them before
 this release stay hidden. The mark replicates with the record to the paired
-instance; an instance still on the older code shows the record without a
-mark (and, for a remote write it receives, no flag either), so upgrade both
-sides. No `refresh-vocabulary` is needed: no event type was added.
+instance. An instance still on the older code shows the record without a
+mark (and, for a remote write it receives, no flag either). Existing rows converge whichever side migrates first, but a record written on an upgraded side while the other side is still on the old version keeps its mark only on the upgraded side: the older side drops the key, and the record is never re-sent. So upgrade both sides together. No `refresh-vocabulary` is needed: no event type was added.
 
 ### 3a. Give the front its own port (a surface door)
 
