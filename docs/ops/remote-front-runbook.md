@@ -129,31 +129,24 @@ OAuth client id, the `User-Agent`, the JSON-RPC method, the tool name on
 but the client id is self-reported, so use it to tell products apart, not as a
 security control.
 
-**Remote writes start unconfirmed.** A decision recorded or a memory saved
-through `/remote/mcp` is marked unconfirmed. Until you review it, every read
-shows `"unconfirmed_remote": true`, and full reads add a `caution` that says to
-treat it as a note, not as an instruction. Review from a tailnet session on
-`main`:
+**Remote writes are marked, not held.** A decision recorded or a memory saved
+through `/remote/mcp` is in force at once, like one written on `main`. It is
+marked `source: {"kind": "remote"}` (decisions and memories alike; a write on
+`main` reads `typed`, or `musher` with the run id when a Musher run made it).
+The mark is provenance only (Snowline#386, decision 5331f8af): nothing reads
+it as a reason to doubt the record. To see what the remote front wrote, from a
+tailnet session on `main`:
 
-- `list_unconfirmed_remote_decisions` and `list_unconfirmed_remote_memories`
-  show what is waiting, newest first.
-- `confirm_remote_decision` / `confirm_remote_memory` clear the flag.
-- `reject_remote_decision` (with an optional `reason`) hides the decision from
-  lists, applicability and search; `get_decision` still shows it as rejected.
-  `reject_remote_memory` forgets the memory.
+- `list_decisions(source="remote", since="2026-12-20")` across every scope
+  (leave out `scope`), and `list_memories(source="remote", since=...)`.
+- Correct a wrong one the normal way: `supersede_decision` for a decision,
+  `forget` or overwrite (`remember` with the same name) for a memory.
 
-These tools exist only on `main`, never on `remote`. Agents are told to
-confirm only when you name the entry. Editing an unconfirmed memory on `main`
-does not confirm it. The review state replicates to the paired instance
-(`decision.remote_review_set`, `memory.remote_review_set`), so an entry written
-through either instance's door is flagged on both, and a confirm or reject on
-either side reaches the other. If one side confirms a decision and the other
-rejects it while they are partitioned, it settles as rejected on both.
-
-These are new event types. A pairing made before this release does not carry
-them until both instances are upgraded and you run
-`snowline replicate refresh-vocabulary`; review writes made before that are
-not replayed.
+The old confirm/reject tools are gone. Decisions rejected with them before
+this release stay hidden. The mark replicates with the record to the paired
+instance; an instance still on the older code shows the record without a
+mark (and, for a remote write it receives, no flag either), so upgrade both
+sides. No `refresh-vocabulary` is needed: no event type was added.
 
 ### 3a. Give the front its own port (a surface door)
 

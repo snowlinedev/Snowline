@@ -140,6 +140,32 @@ def migrated_db() -> str:
 
 
 @pytest.fixture()
+def scratch_migrations():
+    """`(alembic_config, engine)` on an EMPTY scratch database of its own (not
+    the session's migrated one), for a test that walks one migration up and
+    down over seeded data. Dropped afterwards."""
+    if not _postgres_reachable():
+        pytest.skip("Postgres not reachable — migration test skipped")
+    url = (
+        sa.make_url(TEST_DB_URL)
+        .set(database=f"{_db_name(TEST_DB_URL)}_scratch")
+        .render_as_string(hide_password=False)
+    )
+    drop_database(url)
+    create_database(url)
+    prev = os.environ.get("SNOWLINE_GOVERNANCE_DATABASE_URL")
+    os.environ["SNOWLINE_GOVERNANCE_DATABASE_URL"] = url
+    engine = sa.create_engine(url, future=True)
+    try:
+        yield alembic_config(), engine
+    finally:
+        engine.dispose()
+        if prev is not None:
+            os.environ["SNOWLINE_GOVERNANCE_DATABASE_URL"] = prev
+        drop_database(url)
+
+
+@pytest.fixture()
 def clean_db(migrated_db):
     """Truncate the governance tables before each test (so writes a test makes are
     visible across the separate sessions a tool opens — mirroring production).

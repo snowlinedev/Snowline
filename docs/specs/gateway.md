@@ -25,6 +25,15 @@ composes; it never imports plugin code (plugins are addressed by URL).
   - **Transport**: proxy MCP **streamable-HTTP** to the plugin's `base_url` +
     path, preserving session + streaming semantics. *(This is the meatiest
     implementation risk — session affinity across the proxy.)*
+  - **Pass-through headers** (#386): the gateway opens a fresh upstream
+    session per call, so client headers do not reach the plugin by
+    themselves. Exactly the headers in `gateway.FORWARDED_REQUEST_HEADERS`
+    are copied from the client's `tools/call` request onto the upstream
+    request: today only `X-Snowline-Musher-Run`, which a Musher run sends so
+    the plugin stamps its writes `source: musher` with that run id. The value
+    goes up verbatim; the plugin validates it and reads it from the MCP
+    request context (`snowline_plugin_sdk.write_source`). Provenance on a
+    trusted tailnet, not a security control.
 - **Isolation is plugin-side and structural**: the gateway composes *whole*
   surfaces and never reasons about individual tools, so a tool appears on a
   surface only because a plugin mapped it there (`record_decision` never lands on

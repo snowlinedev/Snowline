@@ -53,7 +53,8 @@ async def _list_tools(app, route: str) -> list[str]:
 
 def test_main_surface_served_at_mcp():
     """A real client reaches the memory surface at exactly `/mcp` (the manifest
-    path) and sees the five memory tools plus the three owner-review tools."""
+    path) and sees exactly the five memory tools (the owner-review tools
+    were removed by #386)."""
     names = anyio.run(_list_tools, _app(), "/mcp")
     assert set(names) == {
         "remember",
@@ -61,13 +62,10 @@ def test_main_surface_served_at_mcp():
         "memory_digest",
         "list_memories",
         "forget",
-        "list_unconfirmed_remote_memories",
-        "confirm_remote_memory",
-        "reject_remote_memory",
     }
 
 
-REVIEW_TOOLS = (
+REMOVED_REVIEW_TOOLS = (
     "list_unconfirmed_remote_memories",
     "confirm_remote_memory",
     "reject_remote_memory",
@@ -81,10 +79,9 @@ def test_remote_surface_served_at_remote_mcp_without_forget():
     names = anyio.run(_list_tools, _app(), "/remote/mcp")
     assert names == ["list_memories", "memory_digest", "recall", "remember"]
     main = anyio.run(_list_tools, _app(), "/mcp")
-    # The owner-review tools are main-only: the public door must never be able
-    # to confirm (or reject) its own writes.
-    for review_tool in REVIEW_TOOLS:
-        assert review_tool in main
+    # The retired owner-review tools (#386) are on neither surface.
+    for review_tool in REMOVED_REVIEW_TOOLS:
+        assert review_tool not in main
         assert review_tool not in names
     assert "forget" in main
 

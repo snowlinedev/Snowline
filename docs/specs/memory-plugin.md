@@ -136,8 +136,26 @@ All verbs run their blocking DB work in a thread (the monolith's
   page with `next_offset`. `full=True` is the legacy unclipped dump, still
   paginated. Deterministic (no FTS, no ranking). Call it at the top of any
   session.
-- **`list_memories(kind?, scope?, limit?)`** — hygiene/browse. Headers (name,
-  description, kind, scope, updated_at), newest-first, filtered like `recall`.
+- **`list_memories(kind?, scope?, limit?, source?, since?, offset?)`** —
+  hygiene/browse. Headers (name, description, kind, scope, updated_at,
+  source), newest-first, filtered like `recall` (no scope = every scope).
+  `source` (`typed`/`remote`/`musher`) and `since` (ISO date or time, on the
+  latest write's authoring clock) answer "what did remote / Musher write
+  since T" (#386); paged with `offset`/`next_offset`.
+
+**Source mark (#386, decision `5331f8af`).** Every memory records where its
+LATEST winning write came from: `typed` (a session on `main`), `remote` (the
+`remote` surface's create-only `remember`) or `musher` (a write on `main`
+whose request carried `X-Snowline-Musher-Run`, with that run id). It is part
+of the LWW register value: an upsert replaces it with the content, and it
+replicates on `memory.set` (a widened `source` key, read only on presence; a
+peer on the older code sends none, so its writes read "not recorded").
+`remember`, `recall` and `list_memories` rows carry `source: {"kind",
+"run_id"}` or `null` (not recorded); the digest's one-line entries do not, to
+stay compact. Provenance only: nothing discounts a memory because of it. The
+old unconfirmed-remote review flow and its tools are gone; the
+`remote_memory_reviews` table is dropped by the #386 migration, which marks
+the memories it knew about `remote`.
 - **`forget(name)`** — delete one memory by name. Idempotent (a no-op miss
   reports `forgotten: false`).
 

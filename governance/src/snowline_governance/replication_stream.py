@@ -51,6 +51,7 @@ from datetime import datetime, timedelta, timezone
 
 from snowline_plugin_sdk.replication import emit as sdk_emit
 from snowline_plugin_sdk.replication.skew import KeyInventory
+from snowline_plugin_sdk.write_source import source_out
 
 from snowline_governance.contract import (
     EVENT_ARTIFACT_CODE_REFS_SET,
@@ -129,6 +130,13 @@ PAYLOAD_KEYS: dict[str, frozenset[str]] = {
     }.items()
 }
 WIDENED_KEYS: dict[str, frozenset[str]] = {t: frozenset() for t in PAYLOAD_KEYS}
+# `source` (Snowline#386): the decision's source mark, `{"kind", "run_id"}` or
+# null (not recorded). Emitted from the train after v0.5.22; an older peer ignores the
+# key (its apply reads named keys only), and `_apply_decision` reads it only
+# on presence, so an older peer's decision arrives with the source not
+# recorded. Fold into PAYLOAD_KEYS after one train.
+WIDENED_KEYS[EVENT_DECISION_RECORDED] = frozenset({"source"})
+WIDENED_KEYS[EVENT_DECISION_SUPERSEDED] = frozenset({"source"})
 # `lww_source`: the register's ORIGINAL author, added ONLY by the §7.1 backfill
 # enumerator (`_replay_register`, cold-start union #284) on the register-class
 # events; apply reads it via `payload.get("lww_source")` in `_lww_apply`.
@@ -144,6 +152,12 @@ OPTIONAL_KEYS: dict[str, frozenset[str]] = {
     )  # == LWW_REGISTERS (asserted in tests)
 }
 KEY_INVENTORY = KeyInventory(PAYLOAD_KEYS, WIDENED_KEYS, OPTIONAL_KEYS)
+
+# Event types governance no longer emits on a LIVE write but still emits from
+# the §7.1 backfill enumerator and still applies (#386): the owner-review flow
+# is retired, but the rejected rows it left replicate on a cold-start union,
+# and a peer on the older code still sends review events.
+RETIRED_LIVE_EVENT_TYPES: frozenset[str] = frozenset({EVENT_DECISION_REMOTE_REVIEW_SET})
 
 # The manifest's declared ingest route (§4) — the SDK router serves it and
 # `registration.build_manifest` advertises it; one constant so they can't skew.
@@ -287,6 +301,9 @@ def decision_payload(row) -> dict:
             "supersedes_id": (
                 str(row.supersedes_id) if row.supersedes_id else None
             ),
+            # #386: the source mark, set once at write time (immutable, like
+            # the rest of a decision), so the peer reads the same mark.
+            "source": source_out(row.source_kind, row.source_run_id),
         }
     )
 
@@ -310,9 +327,10 @@ def marked_compatible_payload(
 
 
 def remote_review_payload(review) -> dict:
-    """`decision.remote_review_set` (Snowline#341 follow-up): the owner-review
-    state of a remote-recorded decision. Carries the whole review row so apply
-    is a self-contained monotone merge (`decisions.merge_remote_review`)."""
+    """`decision.remote_review_set` (Snowline#341 follow-up): a decision the
+    owner rejected. Since #386 only the backfill enumerator emits it (for the
+    `rejected` rows that remain); live writes no longer do. Carries the whole
+    row so apply is self-contained (`decisions.merge_remote_review`)."""
     return _base(
         {
             "decision_id": str(review.decision_id),
@@ -694,8 +712,8 @@ def enumerate_backfill(session):
             c.marked_compatible_at,
         )
 
-    # 2b. Remote-write review states (Snowline#341): the current state of each
-    #     review row, so a freshly paired peer flags what this side flags.
+    # 2b. Decisions the owner rejected (Snowline#341; the only review rows
+    #     left after #386), so a freshly paired peer hides what this side hides.
     for review in session.scalars(
         select(RemoteDecisionReview).order_by(
             RemoteDecisionReview.recorded_at, RemoteDecisionReview.decision_id

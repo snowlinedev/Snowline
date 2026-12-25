@@ -286,7 +286,8 @@ def test_remote_surface_refuses_and_has_no_escape_hatch(db_session, stub_scope_c
     )
     assert out["decision_full"] == "Use List<int> here"
     assert out["rationale_stored"] is True
-    assert out["unconfirmed_remote"] is True
+    assert out["source"] == {"kind": "remote", "run_id": None}
+    assert "unconfirmed_remote" not in out
     assert _count(db_session) == 1
 
 

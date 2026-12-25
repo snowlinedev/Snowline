@@ -129,6 +129,20 @@ class Decision(Base):
     # REPLICATED decision arrived on; NULL = locally authored. What makes
     # "locally authored" computable for a union backfill's §6.1 detection.
     origin_source: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The SOURCE MARK (Snowline#386, decision 5331f8af): where the decision was
+    # written from - `typed` (an operator session on `main`), `remote` (the
+    # public remote surface) or `musher` (a Musher run, `source_run_id` set).
+    # Set once at write time and replicated with the decision; NULL = written
+    # before the mark existed ("not recorded"). Provenance only: it never
+    # changes whether a decision is in force. Distinct from `origin_source`
+    # (replication provenance: which paired instance the row arrived from).
+    source_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    source_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    # The cross-scope "what did remote / Musher write since T" read (#386).
+    __table_args__ = (
+        Index("ix_decisions_source_recorded", "source_kind", "recorded_at"),
+    )
 
 
 class Artifact(Base):
@@ -536,23 +550,22 @@ class DecisionConcurrence(Base):
 
 
 class RemoteDecisionReview(Base):
-    """The owner-review state of a decision recorded through the PUBLIC `remote`
-    surface (work item 4a5c16d8). The remote `record_decision` inserts an
-    `unconfirmed` row in the same transaction as the decision; reads flag the
-    decision until the owner confirms it (`confirmed`) or rejects it
-    (`rejected`, which also drops it from the default reads) from the tailnet
-    `main` surface.
+    """A decision the owner REJECTED under the retired remote-review flow
+    (work item 4a5c16d8, retired by Snowline#386). Remote writes no longer
+    create rows here and there is no tool that writes one; the table is kept
+    because rejected decisions must stay hidden, and the #373 rule about a
+    rejected superseder (`decisions.void_superseder_ids_subquery`) reads it.
 
-    A side table, not a column on `decisions`. Its state replicates on its own
-    event (`decision.remote_review_set`), so the paired instance flags the same
-    decisions. `decision_id` is a plain value (no FK),
-    like the other soft references into `decisions` (`DecisionConcurrence`,
-    the shadow citations)."""
+    After the #386 migration every row is `rejected`. A row in another state
+    can still arrive from a paired instance running the older code
+    (`decision.remote_review_set`); `decisions.merge_remote_review` stores only
+    the rejections. `decision_id` is a plain value (no FK), like the other
+    soft references into `decisions`."""
 
     __tablename__ = "remote_decision_reviews"
 
     decision_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
-    # `unconfirmed` | `confirmed` | `rejected`
+    # `rejected` (the only state written since #386)
     state: Mapped[str] = mapped_column(String, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=_utcnow, server_default=func.now()

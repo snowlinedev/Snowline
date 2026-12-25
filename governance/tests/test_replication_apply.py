@@ -1218,38 +1218,53 @@ def _review_state(db_session, decision_id):
     return None if row is None else (row.state, row.note)
 
 
-def test_remote_review_emits_on_record_confirm_and_reject(db_session):
-    """Every review write rides the stream: unconfirmed at record time (after
-    the decision's own event), then the owner's verdict."""
+def test_remote_record_emits_the_source_and_no_review_event(db_session):
+    """#386: a remote decision rides the stream as an ordinary decision event
+    carrying `source: remote`; the retired review event is not emitted."""
     _pair_outbound(db_session)
     scope, sid = "acme/widget", _sid("acme/widget")
-    a = decisions.record_decision(db_session, scope, sid, "remote a", from_remote=True)
-    b = decisions.record_decision(db_session, scope, sid, "remote b", from_remote=True)
-    decisions.confirm_remote_decision(db_session, a["id"])
-    decisions.reject_remote_decision(db_session, b["id"], "no")
-    # A second confirm is an idempotent report and emits nothing.
-    decisions.confirm_remote_decision(db_session, a["id"])
-
+    decisions.record_decision(db_session, scope, sid, "remote a", from_remote=True)
+    decisions.record_decision(
+        db_session, scope, sid, "musher b", source=("musher", "run-9")
+    )
+    decisions.record_decision(db_session, scope, sid, "typed c")
     rows = db_session.scalars(
         select(ReplicationOutboxRow).order_by(ReplicationOutboxRow.seq)
     ).all()
-    seen = [
-        (r.event_type, r.payload["payload"].get("state")) for r in rows
+    assert [(r.event_type, r.payload["payload"]["source"]) for r in rows] == [
+        ("decision.recorded", {"kind": "remote", "run_id": None}),
+        ("decision.recorded", {"kind": "musher", "run_id": "run-9"}),
+        ("decision.recorded", {"kind": "typed", "run_id": None}),
     ]
-    assert seen == [
-        ("decision.recorded", None),
-        ("decision.remote_review_set", "unconfirmed"),
-        ("decision.recorded", None),
-        ("decision.remote_review_set", "unconfirmed"),
-        ("decision.remote_review_set", "confirmed"),
-        ("decision.remote_review_set", "rejected"),
-    ]
-    assert rows[-1].payload["payload"]["note"] == "no"
 
 
-def test_remote_review_apply_flags_the_replicated_decision(db_session, apply_fn):
-    """The failover case: a decision recorded through the OTHER instance's
-    public door arrives flagged here, and reads carry the caution."""
+def test_decision_apply_carries_the_source(db_session, apply_fn):
+    for kind, run_id in (("remote", None), ("musher", "run-1"), ("typed", None)):
+        d = _decision_payload(decision=f"from {kind}")
+        d["source"] = {"kind": kind, "run_id": run_id}
+        apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
+        got = decisions.get_decision(db_session, d["id"])
+        assert got["source"] == {"kind": kind, "run_id": run_id}
+
+
+def test_decision_apply_from_an_older_peer_reads_not_recorded(db_session, apply_fn):
+    """N-1 skew: a peer on the older code sends no `source`; its decision reads
+    `source: null` (not recorded), never typed. A malformed or unknown source
+    is also not recorded, never an apply failure."""
+    d = _decision_payload(decision="old peer")
+    apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
+    assert decisions.get_decision(db_session, d["id"])["source"] is None
+    for bad in ("remote", {"kind": "telepathy"}, None):
+        e = _decision_payload(decision=f"bad {bad!r}")
+        e["source"] = bad
+        apply_fn(db_session, _envelope("decision.recorded", e, seq=1))
+        assert decisions.get_decision(db_session, e["id"])["source"] is None
+
+
+def test_older_peer_unconfirmed_review_marks_the_decision_remote(db_session, apply_fn):
+    """The failover case from an older peer: a decision recorded through ITS
+    public door arrives with no source, then its `unconfirmed` review event.
+    The decision reads `source: remote`, in force, with no flag and no row."""
     d = _decision_payload(decision="from the other door")
     apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
     apply_fn(
@@ -1258,13 +1273,48 @@ def test_remote_review_apply_flags_the_replicated_decision(db_session, apply_fn)
             "decision.remote_review_set", _review_payload(d["id"], "unconfirmed"), seq=2
         ),
     )
-    pending = decisions.list_unconfirmed_remote_decisions(db_session)
-    assert [p["id"] for p in pending["decisions"]] == [d["id"]]
     got = decisions.get_decision(db_session, d["id"])
-    assert got["unconfirmed_remote"] is True and got["caution"]
+    assert got["source"] == {"kind": "remote", "run_id": None}
+    assert "unconfirmed_remote" not in got and "caution" not in got
+    assert _review_state(db_session, uuid.UUID(d["id"])) is None
+    listed = decisions.list_decisions(
+        db_session, scope_id=_sid("acme/widget"), scope_slug="acme/widget"
+    )
+    assert [x["id"] for x in listed["decisions"]] == [d["id"]]
 
 
-def test_remote_review_apply_is_a_monotone_order_independent_merge(db_session, apply_fn):
+def test_older_peer_review_never_overwrites_a_recorded_source(db_session, apply_fn):
+    d = _decision_payload(decision="musher wrote it")
+    d["source"] = {"kind": "musher", "run_id": "r1"}
+    apply_fn(db_session, _envelope("decision.recorded", d, seq=1))
+    apply_fn(
+        db_session,
+        _envelope(
+            "decision.remote_review_set", _review_payload(d["id"], "confirmed"), seq=2
+        ),
+    )
+    assert decisions.get_decision(db_session, d["id"])["source"]["kind"] == "musher"
+
+
+def test_a_rejection_that_arrives_first_marks_the_late_decision_remote(
+    db_session, apply_fn
+):
+    d = _decision_payload(decision="rejected before it landed")
+    apply_fn(
+        db_session,
+        _envelope(
+            "decision.remote_review_set",
+            _review_payload(d["id"], "rejected", reviewed_at=utcnow(), note="no"),
+            seq=1,
+        ),
+    )
+    apply_fn(db_session, _envelope("decision.recorded", d, seq=2))
+    got = decisions.get_decision(db_session, d["id"])
+    assert got["source"] == {"kind": "remote", "run_id": None}
+    assert got["rejected_remote"] is True
+
+
+def test_remote_review_apply_stores_only_rejections(db_session, apply_fn):
     did = uuid.uuid4()
     t = utcnow()
 
@@ -1276,21 +1326,20 @@ def test_remote_review_apply_is_a_monotone_order_independent_merge(db_session, a
             ),
         )
 
-    # The verdict can arrive before the unconfirmed marker; the late marker
-    # must not reopen it.
+    # The retired states store nothing (#386).
     send("confirmed", 1, reviewed_at=t)
     send("unconfirmed", 2)
-    assert _review_state(db_session, did) == ("confirmed", None)
-    # Re-delivery is a no-op.
-    send("confirmed", 3, reviewed_at=t)
-    assert _review_state(db_session, did) == ("confirmed", None)
-    # Confirmed on one side, rejected on the other: rejected wins everywhere.
+    assert _review_state(db_session, did) is None
+    # A rejection is stored, and a later state never undoes it.
     send("rejected", 4, reviewed_at=t + timedelta(seconds=5), note="no")
     assert _review_state(db_session, did) == ("rejected", "no")
     send("confirmed", 5, reviewed_at=t + timedelta(seconds=9))
+    send("unconfirmed", 6)
     assert _review_state(db_session, did) == ("rejected", "no")
-    # Two rejections: the earliest one's note stands.
-    send("rejected", 6, reviewed_at=t + timedelta(seconds=1), note="first")
+    # Re-delivery is a no-op; of two rejections the earliest one's note stands.
+    send("rejected", 7, reviewed_at=t + timedelta(seconds=5), note="no")
+    assert _review_state(db_session, did) == ("rejected", "no")
+    send("rejected", 8, reviewed_at=t + timedelta(seconds=1), note="first")
     assert _review_state(db_session, did) == ("rejected", "first")
 
 

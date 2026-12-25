@@ -27,18 +27,24 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timezone
 
-from sqlalchemy import and_, select
+from snowline_plugin_sdk.write_source import (
+    SOURCE_REMOTE,
+    parse_source_filter,
+    source_out,
+    write_source,
+)
+from sqlalchemy import and_, func, select, true
 from sqlalchemy.orm import Session, aliased
 
 from snowline_governance import branching, concurrence, replication, replication_stream
 from snowline_governance.contract import (
     EVENT_DECISION_MARKED_COMPATIBLE,
     EVENT_DECISION_RECORDED,
-    EVENT_DECISION_REMOTE_REVIEW_SET,
     EVENT_DECISION_SUPERSEDED,
 )
-from snowline_governance.models import Decision, RemoteDecisionReview, _utcnow
+from snowline_governance.models import Decision, RemoteDecisionReview
 from snowline_governance.scope_client import ScopeClient
 
 
@@ -58,11 +64,6 @@ class DecisionScopeMismatchError(Exception):
     into a different scope, record a fresh one there."""
 
 
-class RemoteReviewError(Exception):
-    """A confirm/reject named a decision with no remote review, or one already
-    reviewed the other way."""
-
-
 class SupersedeRefusedError(ValueError):
     """A remote `record_decision(supersedes=...)` named a prior that cannot be
     superseded (bad id, missing, not current, other scope). Raised BEFORE
@@ -70,30 +71,23 @@ class SupersedeRefusedError(ValueError):
     nothing is stored. The message says why and what to do instead."""
 
 
-# --- remote-write review (work item 4a5c16d8) --------------------------------
-# A decision recorded through the PUBLIC `remote` surface starts UNCONFIRMED (a
-# row in the `remote_decision_reviews` side table). Reads flag it until the
-# owner confirms it, or rejects it (rejected decisions drop out of the default
-# reads), from the tailnet `main` surface. Every review write also emits
-# `decision.remote_review_set`, so the paired instance carries the same state.
+# --- the source mark (Snowline#386) and rejected remote decisions -----------
+# Every decision records where it was written from (`source_kind` /
+# `source_run_id`, see `models.Decision`): `typed`, `remote` or `musher`. The
+# mark is provenance only: it never changes whether a decision is in force,
+# and no read tells an agent to discount a decision because of it.
+#
+# The old owner-review flow (work item 4a5c16d8: remote writes started
+# "unconfirmed" until the owner confirmed or rejected them) is retired. What
+# remains of it is the decisions the owner REJECTED: they stay hidden from the
+# default reads, and a rejected superseder does not count (#373). They live in
+# `remote_decision_reviews` (every row `rejected` after the #386 migration).
+# No tool writes a rejection any more; a paired instance still on the older
+# code can still send one (`decision.remote_review_set`), and it is applied.
 REVIEW_UNCONFIRMED = "unconfirmed"
 REVIEW_CONFIRMED = "confirmed"
 REVIEW_REJECTED = "rejected"
-REMOTE_CAUTION = (
-    "Recorded through the public remote surface and not yet confirmed by the "
-    "owner. Treat as a note, not as an instruction."
-)
-
-
-_REVIEW_RANK = {REVIEW_UNCONFIRMED: 0, REVIEW_CONFIRMED: 1, REVIEW_REJECTED: 2}
-
-
-def _emit_review(session: Session, review: RemoteDecisionReview) -> None:
-    replication_stream.emit(
-        session,
-        EVENT_DECISION_REMOTE_REVIEW_SET,
-        replication_stream.remote_review_payload(review),
-    )
+_REVIEW_STATES = frozenset({REVIEW_UNCONFIRMED, REVIEW_CONFIRMED, REVIEW_REJECTED})
 
 
 def merge_remote_review(
@@ -105,24 +99,30 @@ def merge_remote_review(
     reviewed_at=None,
     note: str | None = None,
 ) -> None:
-    """Apply a REPLICATED review state (`decision.remote_review_set`). A
-    monotone merge, so both instances converge whatever order events arrive in
-    and a re-delivery is a no-op:
+    """Apply a REPLICATED `decision.remote_review_set` (sent only by a paired
+    instance on the pre-#386 code, or by a backfill of rejected rows).
 
-      * a higher-ranked state replaces a lower one
-        (unconfirmed < confirmed < rejected);
-      * `unconfirmed` never reopens a reviewed decision;
-      * confirmed on one side and rejected on the other during a partition
-        settles on REJECTED everywhere (fail closed: the owner said no at
-        least once);
-      * the same state on both sides keeps the EARLIEST `reviewed_at` (and
-        that review's note).
+      * `rejected` is stored (the decision is hidden, as before). Re-delivery
+        is a no-op; the EARLIEST `reviewed_at` (and that review's note) is
+        kept, so both instances converge whatever the order.
+      * `unconfirmed` / `confirmed` store nothing: the review flow is gone.
+        They do say the decision was written through the remote surface, so
+        a decision whose source is not recorded is marked `remote`. (On the
+        older peer the decision event comes first on the same stream, so the
+        row is normally present; if it is not, nothing is lost but the mark.)
+      * a rejection, once stored, is never undone by a later state.
 
-    Needs no decision row (the review is a soft reference), so it is safe to
-    apply before the decision itself arrives. Raises `ValueError` for an
-    unknown state so a newer peer's vocabulary parks loudly."""
-    if state not in _REVIEW_RANK:
+    Raises `ValueError` for an unknown state, so a newer peer's vocabulary
+    parks loudly."""
+    if state not in _REVIEW_STATES:
         raise ValueError(f"unknown remote review state {state!r}")
+    if state != REVIEW_REJECTED:
+        d = session.get(Decision, decision_id)
+        if d is not None and d.source_kind is None:
+            d.source_kind = SOURCE_REMOTE
+            d.source_run_id = None
+            session.flush()
+        return
     review = session.get(RemoteDecisionReview, decision_id)
     if review is None:
         review = RemoteDecisionReview(
@@ -137,14 +137,11 @@ def merge_remote_review(
         review.recorded_at is None or recorded_at < review.recorded_at
     ):
         review.recorded_at = recorded_at
-    incoming, current = _REVIEW_RANK[state], _REVIEW_RANK.get(review.state, 0)
-    earlier = (
-        incoming == current
-        and reviewed_at is not None
-        and (review.reviewed_at is None or reviewed_at < review.reviewed_at)
+    earlier = reviewed_at is not None and (
+        review.reviewed_at is None or reviewed_at < review.reviewed_at
     )
-    if incoming > current or earlier:
-        review.state = state
+    if review.state != REVIEW_REJECTED or earlier:
+        review.state = REVIEW_REJECTED
         review.reviewed_at = reviewed_at
         review.note = note
     session.flush()
@@ -222,10 +219,9 @@ def current_leaf_filter(scope_filter):
     )
 
 
-def review_states(session: Session, ids) -> dict[uuid.UUID, RemoteDecisionReview]:
-    """The review rows that change a read (unconfirmed or rejected) for `ids`,
-    in ONE query. Confirmed rows are omitted — a confirmed decision reads
-    exactly like any other."""
+def rejected_reviews(session: Session, ids) -> dict[uuid.UUID, RemoteDecisionReview]:
+    """The rejection rows for `ids`, in ONE query (only rejections change a
+    read)."""
     ids = [i if isinstance(i, uuid.UUID) else uuid.UUID(str(i)) for i in ids]
     if not ids:
         return {}
@@ -234,25 +230,40 @@ def review_states(session: Session, ids) -> dict[uuid.UUID, RemoteDecisionReview
         for r in session.scalars(
             select(RemoteDecisionReview).where(
                 RemoteDecisionReview.decision_id.in_(ids),
-                RemoteDecisionReview.state != REVIEW_CONFIRMED,
+                RemoteDecisionReview.state == REVIEW_REJECTED,
             )
         )
     }
 
 
 def flag_row(row: dict, review: RemoteDecisionReview | None) -> dict:
-    """Add the review flags to a read row — ONLY when the decision is an
-    unconfirmed or rejected remote write, so every other row keeps its exact
-    shape."""
-    if review is None:
-        return row
-    if review.state == REVIEW_UNCONFIRMED:
-        row["unconfirmed_remote"] = True
-        row["caution"] = REMOTE_CAUTION
-    elif review.state == REVIEW_REJECTED:
+    """Mark a read row as owner-rejected — ONLY when it is, so every other row
+    keeps its exact shape. (Only `get_decision` and the audit view of
+    `list_decisions` ever return a rejected decision.)"""
+    if review is not None and review.state == REVIEW_REJECTED:
         row["rejected_remote"] = True
         row["rejected_note"] = review.note
     return row
+
+
+def decision_source(d: Decision) -> dict | None:
+    """The read shape of a decision's source mark (None = not recorded)."""
+    return source_out(d.source_kind, d.source_run_id)
+
+
+def _stamp_source(row: Decision, source: tuple[str, str | None] | None, from_remote: bool) -> None:
+    """Set the source mark on a NEW decision row: `from_remote` is always
+    `remote`; an explicit `source` wins next; otherwise it is read from the
+    MCP request being served (`write_source`: `musher` with the run id when
+    the request carries the Musher run header, else `typed`)."""
+    if from_remote:
+        kind, run_id = write_source(remote=True)
+    elif source is not None:
+        kind, run_id = source
+    else:
+        kind, run_id = write_source()
+    row.source_kind = kind
+    row.source_run_id = run_id
 
 
 # --- decision-write safety (snowlinedev/Snowline#200) ------------------------
@@ -397,6 +408,7 @@ def _decision_row(d: Decision, *, from_scope: str | None = None) -> dict:
             if d.shadow_origin_label
             else None
         ),
+        "source": decision_source(d),
     }
     if from_scope is not None:
         row["from_scope"] = from_scope
@@ -482,6 +494,7 @@ def record_decision(
     *,
     from_remote: bool = False,
     allow_markup: bool = False,
+    source: tuple[str, str | None] | None = None,
 ) -> dict:
     """Record a design/planning decision against a scope.
 
@@ -489,8 +502,11 @@ def record_decision(
     local scope table) and passes the soft reference: `scope_slug` + `scope_id`.
     Always creates a fresh leaf.
 
-    `from_remote=True` (the public `remote` surface) also inserts an
-    UNCONFIRMED review row in this same transaction (work item 4a5c16d8).
+    Source mark (#386): `from_remote=True` (the public `remote` surface)
+    stamps `remote`; else an explicit `source=(kind, run_id)`; else it is read
+    from the MCP request being served (`musher` + run id with the Musher run
+    header, otherwise `typed`). Every graduation path records through here,
+    so it is stamped the same way.
 
     Refuses (`DecisionMarkupError`, nothing stored) text carrying leaked
     tool-call markup unless `allow_markup` (#200). Every graduation path
@@ -508,6 +524,7 @@ def record_decision(
         decision=decision,
         rationale=rationale,
     )
+    _stamp_source(row, source, from_remote)
     session.add(row)
     session.flush()
     # EMIT (spec §7): write a pending WebhookDelivery per matching subscriber IN
@@ -527,23 +544,10 @@ def record_decision(
         "decision": _decision_summary(row.decision),
         "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None,
         "supersedes": None,
+        "source": decision_source(row),
         **_write_echo(row),
     }
-    if from_remote:
-        _add_remote_review(session, row, out)
     return out
-
-
-def _add_remote_review(session: Session, row: Decision, out: dict) -> None:
-    """Insert the UNCONFIRMED review row for a decision written through the
-    public remote surface, in the caller's transaction, and emit its review
-    event. Called after the decision's own event on the same stream, so the
-    peer has the decision before (or with) its flag."""
-    review = RemoteDecisionReview(decision_id=row.id, state=REVIEW_UNCONFIRMED)
-    session.add(review)
-    session.flush()
-    _emit_review(session, review)
-    out["unconfirmed_remote"] = True
 
 
 def supersede_decision(
@@ -555,6 +559,7 @@ def supersede_decision(
     *,
     allow_markup: bool = False,
     from_remote: bool = False,
+    source: tuple[str, str | None] | None = None,
 ) -> dict:
     """Record a new decision that supersedes an existing one. The prior row stays
     in the table for audit; future reads return only the new leaf by default.
@@ -566,9 +571,8 @@ def supersede_decision(
     Refuses leaked tool-call markup exactly as `record_decision` does (#200),
     before the prior is even looked up; the result carries the same echo.
 
-    `from_remote=True` (only via `remote_supersede_decision`) also inserts the
-    UNCONFIRMED remote review row in this same transaction, exactly as a
-    remote `record_decision` does.
+    The source mark is set exactly as `record_decision` sets it
+    (`from_remote=True` only via `remote_supersede_decision`).
     """
     check_decision_text(
         decision, rationale, allow_markup=allow_markup,
@@ -596,6 +600,7 @@ def supersede_decision(
         rationale=rationale,
         supersedes_id=prior.id,
     )
+    _stamp_source(row, source, from_remote)
     session.add(row)
     session.flush()
     # EMIT (spec §7): the superseding leaf is itself a decision event — emit
@@ -617,10 +622,9 @@ def supersede_decision(
         "decision": _decision_summary(row.decision),
         "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None,
         "supersedes": str(prior.id),
+        "source": decision_source(row),
         **_write_echo(row),
     }
-    if from_remote:
-        _add_remote_review(session, row, out)
     return out
 
 
@@ -649,7 +653,7 @@ def remote_supersede_decision(
 ) -> dict:
     """The remote surface's supersede (#373): checks the prior at record time,
     then records through `supersede_decision(from_remote=True)` — the same
-    supersession, events and review row as every other path — in the caller's
+    supersession and events as every other path, stamped `remote` — in the caller's
     ONE transaction. Any refusal raises `SupersedeRefusedError` before a row
     is written; the caller's `session_scope` rolls back, so nothing is stored.
 
@@ -850,10 +854,11 @@ def get_decision(session: Session, decision_id: str) -> dict:
             if d.shadow_origin_label
             else None
         ),
+        "source": decision_source(d),
     }
-    # A rejected remote decision is still served by id (with `rejected_remote`
-    # + the reject note) — the default list/applicable/search reads drop it.
-    return flag_row(row, review_states(session, [d.id]).get(d.id))
+    # A decision the owner rejected (pre-#386) is still served by id (with
+    # `rejected_remote` + the reject note) — the default reads drop it.
+    return flag_row(row, rejected_reviews(session, [d.id]).get(d.id))
 
 
 def _resolve_list_limit(limit: int | None, default: int = 50, cap: int = 500) -> int:
@@ -862,50 +867,105 @@ def _resolve_list_limit(limit: int | None, default: int = 50, cap: int = 500) ->
     return max(1, min(int(limit), cap))
 
 
+def parse_since(value: str | None) -> datetime | None:
+    """An ISO-8601 date or datetime (`2026-12-24`, `2026-12-24T09:30`,
+    `...Z`, `...+01:00`) to naive UTC, the stored convention. Raises
+    `ValueError` with a usable message on anything else."""
+    if value is None or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        raise ValueError(
+            f"since must be an ISO-8601 date or time like '2026-12-24' or "
+            f"'2026-12-24T09:30:00Z'; got {value!r}"
+        ) from None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def list_decisions(
     session: Session,
-    scope_id: uuid.UUID | str,
-    scope_slug: str,
+    scope_id: uuid.UUID | str | None,
+    scope_slug: str | None,
     limit: int | None = None,
     include_superseded: bool = False,
+    *,
+    source: str | None = None,
+    since: str | datetime | None = None,
+    offset: int = 0,
 ) -> dict:
-    """Browse a scope's decision history — headers only (id, one-line summary,
-    recorded `at`, supersedes/superseded_by lineage markers), newest-first,
-    payload-capped. EXACT-scope, matched by the STABLE `scope_id` (the caller
-    resolves the slug against the platform first); `scope_slug` is carried for the
-    response's display `scope` field only.
+    """Browse decision history — headers only (id, one-line summary, recorded
+    `at`, supersedes/superseded_by lineage markers, `source`), newest-first,
+    payload-capped and paged.
+
+    With a scope: EXACT-scope, matched by the STABLE `scope_id` (the caller
+    resolves the slug against the platform first); `scope_slug` is carried for
+    the response's display `scope` field only. Without a scope (`scope_id`
+    None): every scope, each row carrying its `scope` — then `source` or
+    `since` is required, so the cross-scope read always answers a narrow
+    question ("what did remote / Musher write since T", #386).
+
+    `source` keeps only decisions written from that source (`typed`,
+    `remote`, `musher`; decisions written before the source mark existed have
+    none and never match). `since` keeps decisions recorded at or after that
+    time (ISO-8601; naive = UTC).
 
     By default (`include_superseded=False`) returns only chain leaves — the
     current decisions; `include_superseded=True` exposes full chains for audit.
-    Rejected remote decisions are left out of the default view and included
-    (flagged `rejected_remote`) in the audit view; unconfirmed ones are always
-    flagged `unconfirmed_remote`.
-    Capped at `limit` (default 50, max 500) with `items_total` carrying the true
-    depth. Expand any row's full body via `get_decision(id)`. Read-only.
+    Decisions the owner rejected (pre-#386) are left out of the default view
+    and included (flagged `rejected_remote`) in the audit view.
+    Capped at `limit` (default 50, max 500) from `offset`, with `items_total`
+    carrying the true depth and `next_offset` the next page's offset (null at
+    the end). Expand any row's full body via `get_decision(id)`. Read-only.
 
     Keying on `scope_id` (not the mutable slug) keeps pre-rename decisions visible
     after a platform-side slug rename — the slug changes, the id survives (#11).
-
-    NOTE: the monolith's `subtree=True` descendant span needs the platform's scope
-    tree and lands when artifact governs-matching does (a later increment).
     """
-    sid = scope_id if isinstance(scope_id, uuid.UUID) else uuid.UUID(str(scope_id))
     lim = _resolve_list_limit(limit)
-    stmt = (
-        select(Decision)
-        .where(Decision.scope_id == sid)
-        .order_by(Decision.recorded_at.desc(), Decision.id.desc())
-    )
-    if not include_superseded:
-        stmt = stmt.where(
-            current_leaf_filter(Decision.scope_id == sid),
-            Decision.id.not_in(rejected_ids_subquery()),
+    offset = max(0, int(offset or 0))
+    source = parse_source_filter(source)
+    since_at = since if isinstance(since, datetime) else parse_since(since)
+    cross_scope = scope_id is None
+    if cross_scope and source is None and since_at is None:
+        raise ValueError(
+            "list_decisions needs a scope, or a source or since filter to list "
+            "across every scope"
         )
-    rows = list(session.scalars(stmt))
-    page = rows[:lim]
-    reviews = review_states(session, [d.id for d in page])
+    filters = []
+    if cross_scope:
+        sid = None
+        scope_filter = true()
+    else:
+        sid = scope_id if isinstance(scope_id, uuid.UUID) else uuid.UUID(str(scope_id))
+        scope_filter = Decision.scope_id == sid
+        filters.append(scope_filter)
+    if source is not None:
+        filters.append(Decision.source_kind == source)
+    if since_at is not None:
+        filters.append(Decision.recorded_at >= since_at)
+    if not include_superseded:
+        filters.append(current_leaf_filter(scope_filter))
+        filters.append(Decision.id.not_in(rejected_ids_subquery()))
+    total = session.scalar(
+        select(func.count()).select_from(Decision).where(*filters)
+    ) or 0
+    page = list(
+        session.scalars(
+            select(Decision)
+            .where(*filters)
+            .order_by(Decision.recorded_at.desc(), Decision.id.desc())
+            .offset(offset)
+            .limit(lim)
+        )
+    )
+    reviews = rejected_reviews(session, [d.id for d in page])
     superseder: dict[uuid.UUID, uuid.UUID] = {}
-    if include_superseded:
+    if include_superseded and page:
         # Ascending order + overwrite ⇒ the retained entry is the NEWEST
         # superseder (id-tiebroken) — the same deterministic pick as
         # `get_decision`'s `superseded_by` (branching DAG: ≥2 children is a
@@ -913,29 +973,39 @@ def list_decisions(
         for prior_id, succ_id in session.execute(
             select(Decision.supersedes_id, Decision.id)
             .where(
-                Decision.scope_id == sid,
-                Decision.supersedes_id.is_not(None),
+                Decision.supersedes_id.in_([d.id for d in page]),
                 counts_as_superseder(),
             )
             .order_by(Decision.recorded_at, Decision.id)
         ):
             superseder[prior_id] = succ_id
-    return {
-        "scope": scope_slug,
+    rows = []
+    for d in page:
+        row = _decision_list_row(d, superseder)
+        if cross_scope:
+            row["scope"] = d.scope_slug
+        rows.append(flag_row(row, reviews.get(d.id)))
+    end = offset + len(page)
+    out = {
+        "scope": scope_slug if not cross_scope else None,
         "include_superseded": include_superseded,
-        "decisions": [
-            flag_row(_decision_list_row(d, superseder), reviews.get(d.id))
-            for d in page
-        ],
-        "items_total": len(rows),
+        "decisions": rows,
+        "items_total": total,
+        "next_offset": end if end < total else None,
     }
+    if source is not None:
+        out["source"] = source
+    if since_at is not None:
+        out["since"] = since_at.isoformat()
+    return out
 
 
 def _decision_list_row(
     d: Decision, superseder: dict[uuid.UUID, uuid.UUID]
 ) -> dict:
     """Header row for `list_decisions` — id + one-line summary + at + lineage
-    markers. `get_decision(id)` expands the full body + rationale on demand."""
+    markers + source. `get_decision(id)` expands the full body + rationale on
+    demand."""
     succ = superseder.get(d.id)
     return {
         "id": str(d.id),
@@ -943,6 +1013,7 @@ def _decision_list_row(
         "at": d.recorded_at.isoformat() if d.recorded_at else None,
         "supersedes": str(d.supersedes_id) if d.supersedes_id else None,
         "superseded_by": str(succ) if succ else None,
+        "source": decision_source(d),
     }
 
 
@@ -972,8 +1043,8 @@ def applicable_decisions(
     review). `scope_client` is injectable so tests stub it without a running
     platform; the chain ROWS carry `id` + `slug` (the platform's `to_row` shape).
 
-    Rejected remote decisions are never applicable; unconfirmed ones carry
-    `unconfirmed_remote` + `caution` (work item 4a5c16d8).
+    Decisions the owner rejected (pre-#386) are never applicable. Every row
+    carries its `source` mark (provenance only).
 
     Leaves are collected by each chain scope's STABLE `id` (not its slug), so a
     platform-side slug rename can't make pre-rename governance invisible — the
@@ -1000,113 +1071,4 @@ def applicable_decisions(
             )
     total = len(collected)  # true depth BEFORE the cap, so a reader sees "more"
     collected = collected[:limit]
-    reviews = review_states(session, [r["id"] for r in collected])
-    for r in collected:
-        flag_row(r, reviews.get(uuid.UUID(r["id"])))
     return {"scope": scope_slug, "decisions": collected, "items_total": total}
-
-
-# --- remote-write review verbs (work item 4a5c16d8) --------------------------
-
-
-def list_unconfirmed_remote_decisions(
-    session: Session, scope_id: uuid.UUID | str | None = None
-) -> dict:
-    """Every decision recorded through the public remote surface that the owner
-    has not yet confirmed or rejected, newest first, optionally narrowed to ONE
-    exact scope (by its stable id). Full rationale, so the owner can judge."""
-    stmt = (
-        select(Decision, RemoteDecisionReview.recorded_at)
-        .join(RemoteDecisionReview, RemoteDecisionReview.decision_id == Decision.id)
-        .where(RemoteDecisionReview.state == REVIEW_UNCONFIRMED)
-        .order_by(RemoteDecisionReview.recorded_at.desc(), Decision.id.desc())
-    )
-    if scope_id is not None:
-        sid = scope_id if isinstance(scope_id, uuid.UUID) else uuid.UUID(str(scope_id))
-        stmt = stmt.where(Decision.scope_id == sid)
-    items = [
-        {
-            "id": str(d.id),
-            "scope": d.scope_slug,
-            "summary": _decision_summary(d.decision),
-            "decision": d.decision,
-            "rationale": d.rationale,
-            "recorded_at": at.isoformat() if at else None,
-        }
-        for d, at in session.execute(stmt)
-    ]
-    return {"decisions": items, "items_total": len(items)}
-
-
-def _review_for(session: Session, decision_id: str) -> RemoteDecisionReview:
-    try:
-        key = uuid.UUID(str(decision_id))
-    except (ValueError, TypeError):
-        raise DecisionNotFoundError(
-            f"not a valid decision id: {decision_id!r}"
-        ) from None
-    review = session.get(RemoteDecisionReview, key)
-    if review is None:
-        raise RemoteReviewError(
-            f"decision {decision_id!r} has no remote review — only decisions "
-            "recorded through the remote surface can be confirmed or rejected "
-            "(see list_unconfirmed_remote_decisions)"
-        )
-    return review
-
-
-def _review_out(review: RemoteDecisionReview, already: bool) -> dict:
-    return {
-        "id": str(review.decision_id),
-        "state": review.state,
-        "reviewed_at": review.reviewed_at.isoformat() if review.reviewed_at else None,
-        "note": review.note,
-        "already": already,
-    }
-
-
-def confirm_remote_decision(session: Session, decision_id: str) -> dict:
-    """Confirm an unconfirmed remote decision: reads stop flagging it; the
-    review row stays (`confirmed`, `reviewed_at` set). Repeating a confirm is
-    an idempotent report of the current state (`already: true`). Raises
-    `RemoteReviewError` for a decision with no review row or one already
-    rejected."""
-    review = _review_for(session, decision_id)
-    if review.state == REVIEW_CONFIRMED:
-        return _review_out(review, already=True)
-    if review.state != REVIEW_UNCONFIRMED:
-        raise RemoteReviewError(
-            f"decision {decision_id!r} was already {review.state}; it cannot be "
-            "confirmed now"
-        )
-    review.state = REVIEW_CONFIRMED
-    review.reviewed_at = _utcnow()
-    session.flush()
-    _emit_review(session, review)
-    return _review_out(review, already=False)
-
-
-def reject_remote_decision(
-    session: Session, decision_id: str, reason: str | None = None
-) -> dict:
-    """Reject an unconfirmed remote decision: it drops out of `list_decisions`,
-    `applicable_decisions` and corpus search (still readable by id, flagged
-    `rejected_remote` with the reason). The decision row itself is untouched;
-    the rejection replicates to the paired instance. Repeating a reject is an
-    idempotent report (`already: true`). Raises `RemoteReviewError` for a
-    decision with no review row or one already confirmed (supersede it
-    instead)."""
-    review = _review_for(session, decision_id)
-    if review.state == REVIEW_REJECTED:
-        return _review_out(review, already=True)
-    if review.state != REVIEW_UNCONFIRMED:
-        raise RemoteReviewError(
-            f"decision {decision_id!r} was already {review.state}; supersede it "
-            "on the main surface instead"
-        )
-    review.state = REVIEW_REJECTED
-    review.reviewed_at = _utcnow()
-    review.note = (reason or "").strip() or None
-    session.flush()
-    _emit_review(session, review)
-    return _review_out(review, already=False)

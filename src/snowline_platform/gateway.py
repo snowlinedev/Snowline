@@ -56,6 +56,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
@@ -170,6 +171,44 @@ class Upstream:
         return f"{self.base_url}{self.plugin_path}"
 
 
+# --- request headers passed through to the plugin (Snowline#386) -------------
+# The gateway opens a FRESH client session to the owning plugin per call, so a
+# header the MCP client sent to `/mcp` does not reach the plugin by itself.
+# Exactly the headers named here are copied from the client's `tools/call`
+# request onto the gateway's upstream request; nothing else is forwarded.
+# `X-Snowline-Musher-Run` is how a Musher run names itself: the plugin stamps
+# the write `musher` with that run id (`snowline_plugin_sdk.write_source`).
+# The value is passed verbatim; the plugin validates it.
+FORWARDED_REQUEST_HEADERS: tuple[str, ...] = ("x-snowline-musher-run",)
+
+# The headers to put on the upstream request for the call being routed now. Set
+# by the surface server's `tools/call` handler around `SurfaceGateway.call_tool`
+# and read by the connector when it opens the upstream session (same task, so
+# the context variable is visible there).
+_FORWARD_HEADERS: ContextVar[dict[str, str] | None] = ContextVar(
+    "snowline_gateway_forward_headers", default=None
+)
+
+
+def forwarded_headers() -> dict[str, str]:
+    """The pass-through headers for the call being routed now (empty outside
+    a call, or when the client sent none)."""
+    return dict(_FORWARD_HEADERS.get() or {})
+
+
+def _pick_forwarded(headers) -> dict[str, str]:
+    """The `FORWARDED_REQUEST_HEADERS` present on an incoming request's
+    headers (any mapping with `.get`), keyed by their lowercase names."""
+    out: dict[str, str] = {}
+    if headers is None:
+        return out
+    for name in FORWARDED_REQUEST_HEADERS:
+        value = headers.get(name)
+        if value:
+            out[name] = value
+    return out
+
+
 # An UpstreamConnector.connect() yields a *connected, initialized* ClientSession
 # for the duration of an `async with`, then tears it down. Per-request: one
 # connect per list/call. Abstracted so tests can inject an in-memory transport.
@@ -212,17 +251,26 @@ class StreamableHttpConnector:
     on the initialized session, and the upstream's response — including a
     streamed/chunked tool result — is reassembled by `ClientSession` into the
     `ListToolsResult` / `CallToolResult` we return. Per-request connect keeps
-    the first cut correct; pooling is a deferred perf follow-up."""
+    the first cut correct; pooling is a deferred perf follow-up.
 
-    def __init__(self, *, timeout: float = 30.0) -> None:
+    The pass-through headers of the call being routed (`forwarded_headers`,
+    e.g. `X-Snowline-Musher-Run`) go on every request of that upstream
+    session. `transport` is a test seam (an `httpx.ASGITransport` onto an
+    in-process plugin app); production leaves it None."""
+
+    def __init__(self, *, timeout: float = 30.0, transport=None) -> None:
         self._timeout = timeout
+        self._transport = transport
 
     @asynccontextmanager
     async def connect(self, upstream: Upstream) -> AsyncIterator[ClientSession]:
         import httpx
 
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self._timeout), follow_redirects=True
+            timeout=httpx.Timeout(self._timeout),
+            follow_redirects=True,
+            headers=forwarded_headers(),
+            transport=self._transport,
         ) as http_client:
             async with streamable_http_client(
                 upstream.url, http_client=http_client
@@ -853,6 +901,16 @@ def build_surface_server(
     ) -> types.CallToolResult:
         if before_call is not None:
             await before_call(name)
+        # Copy the pass-through headers (Snowline#386) of THIS client request
+        # for the connector; the stateless streamable-HTTP transport serves
+        # each request with its Starlette request in the request context.
+        try:
+            request = server.request_context.request
+        except LookupError:  # not inside a request (direct handler call)
+            request = None
+        token = _FORWARD_HEADERS.set(
+            _pick_forwarded(getattr(request, "headers", None))
+        )
         try:
             return await gateway.call_tool(name, arguments)
         except GatewayError as exc:
@@ -860,6 +918,8 @@ def build_surface_server(
                 content=[types.TextContent(type="text", text=str(exc))],
                 isError=True,
             )
+        finally:
+            _FORWARD_HEADERS.reset(token)
 
     return server
 
@@ -874,6 +934,8 @@ __all__ = [
     "GatewayServer",
     "InstructionsSession",
     "GatewayError",
+    "FORWARDED_REQUEST_HEADERS",
+    "forwarded_headers",
     "discover_upstreams",
     "build_surface_server",
     "namespaced_name",
