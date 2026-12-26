@@ -102,20 +102,27 @@ def test_call_round_trips_over_http():
 
 def test_large_tool_arguments_pass_the_gateway_over_http():
     """A call as large as PM's biggest allowed create (16 MiB of images, about
-    21.4 MiB base64'd) passes the gateway's transport: the MCP library's 4 MiB
+    21.3 MiB base64'd) passes the gateway's transport: the MCP library's 4 MiB
     default body limit would refuse it (snowline-pm#287)."""
-    a = make_stub_plugin("alpha", ["echo"])
+    from mcp.server.fastmcp import FastMCP
+
+    a = FastMCP("alpha", stateless_http=True)
+
+    @a.tool(name="size")
+    async def _size(value: str = "") -> dict:
+        return {"size": len(value)}
+
     reg = PluginRegistry()
     reg.upsert(PluginManifest(name="alpha", base_url="http://alpha", surfaces={"/mcp": "main"}))
     app = _app_with(reg, InMemoryConnector({"http://alpha/mcp": a}))
     size = 4 * -(-16 * 1024 * 1024 // 3)
 
     async def _call(session):
-        return await session.call_tool("alpha__echo", {"value": "A" * size})
+        return await session.call_tool("alpha__size", {"value": "A" * size})
 
     res = anyio.run(_run_against_surface, app, "/mcp", _call)
     assert res.isError is not True
-    assert len(json.loads(res.content[0].text)["echo"]) == size
+    assert json.loads(res.content[0].text) == {"size": size}
 
 
 def test_a_body_over_the_gateway_limit_is_refused():
