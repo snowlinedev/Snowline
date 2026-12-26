@@ -11,11 +11,47 @@
 > rollback rules), `replication-continuity.md` (pairing, outbox, re-seed),
 > `health.md`; operations docs `docs/ops/hub-daemons.md` (hub services,
 > auto-cut, backups).
+>
+> **Revised 2026-12-25** after an independent review (7 blocking and 13
+> non-blocking findings, each fixed here or raised as a question in §1) and
+> to match three things that changed the day after it was written: the
+> Musher watcher is now on for the hub runner; a provider-side dispatch
+> pause exists (snowline-pm #278, snowline-musher #68); and the owner
+> decided that a Musher pipeline may merge on a passing agentic review
+> (decision 6f90a4fa on snowlinedev) and that specs get an agentic review
+> and then his own (decision b863a6c1 on snowlinedev). The deploy step of
+> Musher's pipelines is being specified in the Musher workflows spec, a
+> draft at snowlinedev/snowline-musher#73, and depends on this spec.
+
+## Glossary
+
+- **The mini, the hub.** The same machine: the Mac mini that runs the six
+  live Snowline services. "Hub" names its role, "mini" the hardware.
+- **The MacBook, the spoke.** The second machine. It runs a replicated copy
+  of platform, governance, memory and pm from packaged release trains and
+  is the warm standby.
+- **Staging root.** `~/Library/Application Support/Snowline/staging/`. Every
+  path written `staging/...` in this spec is under it (§4).
+- **Build.** One commit id for each of the four hub repositories, staged and
+  promoted together (§3).
+- **Migration-crossing.** A build under which at least one store's database
+  schema revision changes (§3).
+- **Replication hold.** A marker that stops replication traffic in both
+  directions for the length of a deploy (§8.5).
+- **Service hold.** A marker that makes the hub's service wrappers wait
+  instead of starting their service, so a database can be restored with
+  nothing connected (§8.5).
+- **Musher, run, watcher.** Musher starts headless agent runs against work
+  items. Its watcher polls PM (the work-item provider) and claims flagged
+  items by itself.
+- **Dispatch pause.** PM's switch that stops every Musher runner from
+  claiming new items (`pm__pause_dispatch`, `pm__resume_dispatch`,
+  `pm__dispatch_status`).
 
 ## 0. Summary
 
-Musher is about to drive work items forward unattended, some of them
-Snowline's own. Today a merged change reaches the hub by an agent session
+Musher drives work items forward unattended, some of them Snowline's own
+(its watcher has been on for the hub runner since 2026-12-25). Today a merged change reaches the hub by an agent session
 running `git pull` in each checkout and restarting the services. Nothing
 runs the new code against the hub's real data first, and nothing undoes a
 bad deploy by itself. A change that fails on real data, or a migration that
@@ -27,9 +63,10 @@ The proposal, in one paragraph: a new `snowline deploy` command on the mini
 of databases (`snowline_<store>_staging`) and starts all six services from
 separate checkouts and virtual environments, on loopback ports 8901–8905
 and 8950. It switches off everything that could reach the outside world, at
-two levels: environment kill switches, and a pass over the restored data
-that disables pairing subscriptions and cancels queued Musher runs before
-anything boots. It then runs a smoke test through the real MCP surface:
+three levels: an environment built from nothing with every kill switch set
+and no credential; a pass over the restored data that disables pairing
+subscriptions and cancels queued Musher runs before anything boots; and
+checks before and after boot (§5). It then runs a smoke test through the real MCP surface:
 create a scope and a work item, list it, pull a briefing, read governance
 and memory, load the dashboard, and start a small Musher run against a
 throwaway local git repository. If staging passes, promotion pauses Musher
@@ -44,7 +81,8 @@ something fails.
 
 ### Decisions needed from you
 
-All are in §1 with a recommended answer. The two that shape the build most:
+All are in §1 with a recommended answer. Questions 11 to 16 were added by
+the review of 2026-12-25. The ones that shape the build most:
 
 1. **Rollback across a migration** (§8.5): restore the affected stores from
    the pre-deploy dump, holding replication during the deploy so the spoke
@@ -54,6 +92,12 @@ All are in §1 with a recommended answer. The two that shape the build most:
    to stop old code refusing a newer schema).
 2. **Long Musher runs** (§8.1): pause new dispatch, wait up to 2 hours,
    then defer the deploy and say so. Never cancel a run automatically.
+3. **A build that failed** (question 11): it is not tried again until the
+   code moves or you clear it. Without this the timer would repeat a
+   failing deploy four times an hour.
+4. **Who protects the deploy machinery** (question 15): since Musher may
+   now merge its own pull requests, a change to the deploy code or to
+   staging's safety switches could reach the hub with no human step.
 
 ## 1. Open questions (answer in one pass)
 
@@ -65,14 +109,17 @@ alternative.
    immediately before the restart, under a replication hold (§8.5). On a
    failed health check, restore those stores and the previous code. The cost
    is writes made to the hub during the few minutes of the deploy, which are
-   lost on rollback (the held outbox rows are saved to a file first). The
-   alternatives are roll-forward only, or backward-compatible migrations
-   (§8.5).
+   lost on rollback (the held outbox rows are saved to a file first). That
+   loss is worse than it sounds when only some stores are restored: a write
+   that crossed two stores survives in one and vanishes from the other.
+   Question 12 closes that gap. The alternatives are roll-forward only, or
+   backward-compatible migrations (§8.5).
 2. **Musher runs still going when promotion is ready.** Recommended: pause
    new dispatch (queued runs stay queued), wait up to 2 hours for running
    runs, then resume Musher, record the deploy as `deferred`, and retry at
    the next trigger. Never cancel a run on its own. Only a human flag
-   (`--cancel-runs`) may.
+   (`--cancel-runs`) may. The pause is PM's existing dispatch pause plus a
+   small hold on Musher's own queue (§8.1), not a second pause switch.
 3. **Ephemeral or always-on staging.** Recommended: ephemeral. The deploy
    command starts the staging services as its own child processes and stops
    them when the smoke test ends. `--keep` leaves them up for inspection
@@ -84,15 +131,17 @@ alternative.
    by an agent session on the mini). After about five clean runs, turn on a
    timer: a per-user LaunchAgent `dev.snowline.deploy`, every 15 minutes,
    behind an enable marker, that deploys when `origin/main` of any of the
-   four repos is ahead of what the hub runs (§9).
+   four repos is ahead of what the hub runs (§9). The timer needs the
+   answers to questions 11 and 14 before it is turned on.
 5. **How stale a copy is acceptable.** Recommended: the newest backup run
    whose dumps cover all six stores, refused when older than 3 hours.
    Backups run hourly, so a refusal means the backup job is broken, and that
    is reported as its own failure.
 6. **What a build contains.** Recommended: all four repos (Snowline,
    snowline-pm, snowline-musher, snowline-marketing) and all six services,
-   staged and promoted together every time, even when only one repo moved.
-   Staging one service on its own would leave the combination untested.
+   staged together every time, even when only one repo moved. Staging one
+   service on its own would leave the combination untested. Which services
+   are *restarted* on the hub is a separate choice, question 14.
 7. **The Musher test run.** Recommended: model `haiku`, timeout 300
    seconds, a fresh local bare repository, and an objective that needs one
    Snowline MCP read plus one commit and push (§7, step 8). This spends a
@@ -103,16 +152,75 @@ alternative.
    `hub.deploy` block on `GET /standby` and a row on the dashboard's Standby
    panel. Every failed staging run, failed promotion, rollback or deferral
    also files a PM bug on `snowlinedev/snowline` (one item per build,
-   updated rather than duplicated).
+   updated rather than duplicated). Question 13 asks whether those items
+   are yours only.
 9. **Bypass.** Recommended: `snowline deploy --skip-staging` exists for
    you only. Its use is recorded in the report and filed as a PM item. The
-   timer and Musher never pass it.
+   timer and Musher never pass it. Nothing can enforce "you only": an agent
+   session on the mini runs as the same user. So this is a convention with
+   an audit record, unless you want the flag to demand a typed confirmation
+   at a terminal (say so if you do).
 10. **PM's mode in staging.** Recommended: role `primary` (the default, so
     the code the hub runs is what is tested), with no GitHub tokens and with
     the reconcile and scheduler loops disabled. The alternative,
     `SNOWLINE_PM_ROLE=spoke`, also blocks GitHub, but it changes PM's code
     paths (dispatch, mirror hooks, the provider surface) away from what the
     hub runs.
+11. **A build that failed staging, was rolled back, or needs attention.**
+    Recommended: quarantine it. The same set of four commits is not staged
+    or promoted again by the timer until `origin/main` moves in at least one
+    repo, or you clear the quarantine (`snowline deploy clear <build id>`).
+    Without a rule, the timer would find `origin/main` still ahead after a
+    rollback and repeat the stage, promote, fail and roll back cycle every
+    15 minutes, restarting the hub's services and paying for a model run
+    each time.
+12. **Writes during a migration-crossing deploy.** Recommended: while the
+    replication hold is set, the hub's gateway refuses tool calls that
+    write, with a retryable "deploy in progress" error, on every surface.
+    Then nothing can be written to one store and lost from another when
+    only the crossing stores are restored. Example of what this prevents:
+    marketing's store watch files a PM item and records it as filed; pm is
+    restored and the item is gone; marketing never files it again. The
+    alternative is to dump and restore all six stores from the same instant
+    on every crossing deploy, which still loses the writes but loses them
+    consistently. Both cost a few minutes of refused or lost writes; only
+    crossing deploys are affected.
+13. **Are deploy-failure items yours only?** Recommended: yes. They are
+    filed `human_owned` and never flagged for Musher. With the watcher on,
+    an ordinary bug on `snowlinedev/snowline` could be flagged and claimed,
+    and an unattended run would then try to repair a failed deploy of the
+    hub it is running on.
+14. **Deploys that change nothing that runs, and which services restart.**
+    Recommended, two rules. (a) When every changed path in a build is
+    outside the code that runs (documentation, tests, this spec's own pull
+    request), the timer fast-forwards the checkouts and records
+    `no_runtime_change`: no staging, no Musher pause, no restart. The list
+    of such paths lives in the deploy package and is short. (b) Otherwise
+    staging still boots all six services, but promotion restarts only the
+    services whose repository or locked dependencies changed. The
+    alternative is to restart all six every time, which is simpler and costs
+    a hub restart and a Musher pause of up to 2 hours for every merge.
+15. **Protecting the deploy machinery from unattended merges.** When this
+    spec was written, merging Snowline's own pull requests needed you. Since
+    decision 6f90a4fa (snowlinedev, 2026-12-25) a Musher pipeline may merge
+    on a passing agentic review. So a Musher change to the deploy package,
+    to staging's environment templates and kill switches, to the data pass
+    of §5.2, or to `ops/hub/` could merge and then be deployed with no human
+    step. Recommended: a pull request that touches those paths always waits
+    for you, the same way a spec does under decision b863a6c1. The rule
+    belongs in the merge gate of the Musher workflows spec
+    (snowlinedev/snowline-musher#73), with the path list owned by this spec
+    (§9). Staging gives one further protection by itself: a deploy runs from
+    the code the hub already had, so a broken deploy change is promoted by
+    the old, working code and shows up at the deploy after.
+16. **Does staging's Musher run its watcher?** The hub's does now.
+    Recommended: yes, pointed at the staging gateway, with dispatch paused
+    in the restored PM data before anything boots (§5.2). The watcher then
+    polls staging's PM and claims nothing, which exercises the same code
+    the hub runs, and the smoke test reads `musher__dispatch_status` to
+    confirm it reports `paused`. The alternative, leaving the provider URL
+    unset in staging, is safer by one step and leaves the watcher path
+    untested by every deploy.
 
 ## 2. What exists today (verified by reading)
 
@@ -126,19 +234,29 @@ alternative.
   sources `~/.config/snowline/<svc>.env`, waits for Postgres (and for the
   tailnet address, for the platform), then runs that checkout's
   `.venv/bin/uvicorn`. Ports: platform `100.81.176.75:8850`, governance
-  `127.0.0.1:8801`, pm `8802`, memory `8803`.
+  `127.0.0.1:8801`, pm `8802`, memory `8803`. Each daemon has `KeepAlive`
+  true and `ThrottleInterval` 10: a stopped service is started again by
+  launchd within about 10 seconds. Unloading a daemon (`launchctl bootout`)
+  needs sudo. So the hub has no sudo-free way to keep one of these four
+  services stopped (this matters in §8.5).
 - musher and marketing run as **per-user LaunchAgents** in `gui/501`
   (`~/Library/LaunchAgents/dev.snowline.{musher,marketing}.plist`) from
   `~/Projects/snowline-musher` and `~/Projects/snowline-marketing`, ports
-  8804 and 8805. Musher's plist explains why it is per-user: runs inherit
-  the login keychain (`claude`, `gh`). Both run only while the owner has a
-  GUI login session.
+  8804 and 8805. Musher is per-user so that its runs inherit the login
+  keychain (`claude`, `gh`); the installed plist carries no comment saying
+  so, the reason is recorded in the project's working notes. Both run only
+  while the owner has a GUI login session. A per-user agent can be unloaded
+  and loaded again without sudo (`launchctl bootout` / `bootstrap` in
+  `gui/501`; done on 2026-12-25 to change Musher's environment).
 - Deploy is `git pull` (with `uv sync` when dependencies change) in each
   checkout, then a restart. `~/.local/bin/snowline-restart <svc>...` does the
   restart without sudo. It sends SIGTERM to the daemon processes (KeepAlive
   brings them back) or runs `launchctl kickstart -k` for the two agents,
-  then waits up to 30 seconds for `/health`. `docs/ops/hub-daemons.md` says
-  to check for an auto-cut in flight before restarting the platform.
+  then waits up to 30 seconds for `/health` (the 30 is hard-coded) and
+  checks for a new process id. It has no "stop" verb. The script exists
+  only at that path on the mini; no repository holds it.
+  `docs/ops/hub-daemons.md` says to check for an auto-cut in flight before
+  restarting the platform.
 - Every service migrates its own database to the newest Alembic revision as
   it boots (for example `_migrate_to_head` in `snowline_pm/app.py`, which is
   `command.upgrade(cfg, "head")`). There is no separate migration step, so
@@ -147,8 +265,14 @@ alternative.
   `dashboard/dist` (`config.dashboard_dist()`; the hub's `platform.env` does
   not set `SNOWLINE_DASHBOARD_DIST`). It is rebuilt by `npm run build`,
   which builds into `dashboard/dist.staging` and renames it into place
-  (`dashboard/scripts/promote-dist.mjs`). That directory name has nothing
-  to do with this spec's staging instance.
+  (`dashboard/scripts/promote-dist.mjs`, which moves the old tree to
+  `dist.old` and then deletes it: no previous bundle is kept). That
+  directory name has nothing to do with this spec's staging instance.
+- The hub's gateway also has a seventh registered plugin, `walkthrough`,
+  which runs on the MacBook and registers over the tailnet (seen in the
+  hub's `GET /plugins` on 2026-12-25). It is not one of the hub's services.
+  "The six services" in this spec means the six that run on the mini; the
+  health checks require at least those six and ignore any other plugin.
 
 ### 2.2 Stack sync and its automatic revert (spoke only)
 
@@ -189,11 +313,15 @@ The hub's platform process runs an hourly auto-cut
 enabled by `~/.config/snowline/autocut.enabled`, which exists on the mini.
 When `origin/main` has moved past `release/train.json` in the platform or pm
 checkout, it checks its gates (checkouts on `main`, clean, at `origin/main`;
-hub healthy; milestone gate). It then cuts the next patch train (tests in
+hub healthy; milestone gate). "Clean" includes untracked files: the gate
+reads `git status --porcelain`. On 2026-12-25 the report read `gated:
+checkout:platform: working tree is dirty`, and the only entry was the
+untracked `.worktrees/` directory that agent sessions create in the hub's
+platform checkout (this spec's own worktree is in it). It then cuts the next patch train (tests in
 scratch databases, wheel builds, a wheel boot smoke test against an
 **empty** database, tags, GitHub releases) and commits the record. The
 latest cut (v0.5.22) took about 5 minutes (23:32:06 to 23:37:10 UTC in
-`autocut-report.json`). A cut holds `~/Library/Application
+`autocut-report.json`); `docs/ops/hub-daemons.md` says about 6. A cut holds `~/Library/Application
 Support/Snowline/autocut.lock`. Trains cover only platform, governance,
 memory, sdk and pm (`release/components.json`). Musher and marketing are not
 train components.
@@ -221,7 +349,8 @@ hour.** §13 item 1 fixes that.
 | `release.runner.Runner` (the subprocess seam with `read` vs `run` and dry-run) | Reused by the deploy package, as `stack/` already does. |
 | Stack sync's migration-crossed rule and health-then-revert shape | Reused as the model for hub promotion. The hub gets the same "code-only revert when no migration crossed" rule, plus a database restore when one did (§8.5), which sync does not have. |
 | Stack sync itself | Not used on the hub (it is spoke-only by design, decision 54447516) and not replaced. The spoke keeps updating from trains as now. |
-| `snowline-restart` | Reused for the hub restart, with a longer health budget for services that migrate (stack sync found 30 seconds too short for boot migrations, hence its 120-second budget). |
+| `snowline-restart` | Not reused as it is: its 30-second wait is hard-coded and no repository holds the script. The deploy package does the restart itself (SIGTERM for the four daemons, `launchctl kickstart -k` for the two agents, a new-process-id check) with its own health budget; stack sync found 30 seconds too short for boot migrations, hence its 120-second budget. The script stays for hand use. |
+| PM's dispatch pause (`pm__pause_dispatch`, `pm__resume_dispatch`, `pm__dispatch_status`; snowline-pm #278, snowline-musher #68, merged 2026-12-24) | Reused to stop new watcher claims on every runner during promotion (§8.1). It lets started runs finish, and it does not stop Musher's own queue from starting runs that were queued by hand, so §8.1 adds a small hold for that. |
 | Auto-cut | Unchanged. Promotion holds `autocut.lock` so no cut starts mid-deploy. Because promotion moves the hub to `origin/main` commits, it also clears auto-cut's "behind origin/main" gate sooner. |
 | Wheel boot smoke test in the cutter | Kept. It proves a wheel migrates an **empty** database. Staging adds the missing case: **real** data. |
 | Standby readiness | Unchanged in meaning. It gains a `hub.deploy` block next to `hub.autocut` (§10). The staging instance never appears as a peer. |
@@ -241,7 +370,7 @@ hour.** §13 item 1 fixes that.
    "snowline-marketing": {"checkout": "~/Projects/snowline-marketing", "sha": "<40 hex>"}},
  "locks": {"<repo>/uv.lock": "<sha256>", "Snowline/dashboard/package-lock.json": "<sha256>"},
  "dashboard_dist": "<sha256 over the built tree>",
- "hub_before": {"<repo>": "<sha the hub ran when staging started>"},
+ "hub_before": {"<repo>": "<sha the hub's checkout was at when staging started>"},
  "migrations": {"<store>": {"before": "<alembic rev>", "after": "<alembic rev>"}},
  "staged": {"outcome": "passed", "at": "..."}}
 ```
@@ -259,6 +388,17 @@ hour.** §13 item 1 fixes that.
 
 **How promotion guarantees the hub gets exactly what was tested.**
 
+0. Promotion can start up to 24 hours after staging, and the hub can be
+   changed in between (by hand, or with `--skip-staging`). So at its start,
+   promotion reads the hub again: each checkout's HEAD, the commit each
+   running service reports, and each live store's `alembic_version`. If any
+   differs from what `build.json` recorded (`hub_before`, and the "before"
+   of `migrations`), promotion refuses with outcome `hub_changed` and the
+   build must be staged again. A checkout's HEAD alone is not proof of what
+   a process runs (a pull without a restart is possible today), which is
+   why the running services are asked. That each service reports its commit
+   on `/health` is assumed, not checked for all six; where one does not, it
+   is added in build item 3.
 1. Each hub checkout must be on `main`, with no changes to tracked files,
    and its HEAD must be an ancestor of the staged commit. Otherwise
    promotion refuses: someone changed the hub by hand.
@@ -267,11 +407,22 @@ hour.** §13 item 1 fixes that.
 3. `uv sync --frozen` in each checkout installs from the same `uv.lock`
    that staging used (same commit), from the shared uv cache.
 4. The dashboard is **not rebuilt** on the hub. The tree staging built is
-   copied in with the same two-rename swap as `promote-dist.mjs`, and its
-   checksum is compared with `dashboard_dist`. The previous tree is kept as
-   `dashboard/dist.previous` for rollback.
-5. After the restart, each service must be running under a new process id
-   (`snowline-restart` already checks this).
+   copied next to `dashboard/dist` and renamed into place, and its checksum
+   is compared with `dashboard_dist`. Keeping the previous tree is new
+   behaviour (`promote-dist.mjs` deletes it). The previous tree is moved to
+   `staging/previous/dashboard-dist`, under the staging root and on the
+   same volume, so the move is a rename. It is **not** kept inside the hub
+   checkout: an untracked `dashboard/dist.previous` there would make the
+   checkout dirty and gate every later auto-cut (§2.4;
+   `dashboard/.gitignore` lists `dist/`, `dist.staging/` and `dist.old/`
+   only).
+5. After the restart, each service must be running under a new process id.
+
+The deploy command rewrites the code it is running from: it runs from the
+hub's platform virtual environment, and step 2 and 3 replace that code on
+disk. So the deploy process imports its whole package, including the
+rollback and reporting modules, before step 2, and nothing is imported
+after. (`run-autocut.sh` avoids `uv run` for the same reason.)
 
 What this does not prove: that the Python packages installed from the
 cache are byte-identical. A frozen lockfile pins the versions and hashes,
@@ -283,9 +434,10 @@ and that is the same guarantee the hub has today.
 restored from the last backup.
 
 **Proposal: layout.** Everything lives under one root,
-`~/Library/Application Support/Snowline/staging/`, never inside the hub
-checkouts. That keeps auto-cut's clean-checkout gate and agents' worktrees
-out of the way.
+`~/Library/Application Support/Snowline/staging/` (the staging root),
+never inside the hub checkouts. That keeps auto-cut's clean-checkout gate
+and agents' worktrees out of the way. The same holds for everything
+promotion keeps for rollback (§3 step 4, §8.5).
 
 | Item | Hub | Staging |
 |---|---|---|
@@ -294,8 +446,9 @@ out of the way.
 | Dashboard | `snowline-platform/dashboard/dist` | built in the staging worktree (`npm ci && npm run build`), served by setting `SNOWLINE_DASHBOARD_DIST` |
 | Databases | `snowline_{platform,governance,memory,pm,musher,marketing}` | `snowline_<store>_staging`. The deploy code refuses any target database name that does not end in `_staging`. |
 | Ports | platform `100.81.176.75:8850` (+ door 8851), plugins `127.0.0.1:8801`–`8805` | platform `127.0.0.1:8950`, plugins `127.0.0.1:8901`–`8905`, all loopback. Verified free today with `lsof`. |
-| Environment | `~/.config/snowline/<svc>.env`, plist variables | `staging/env/<svc>.env`, written fresh on each run from templates in the deploy package (§5). Nothing from the hub's env files is copied, so no token can leak in by accident. |
-| Processes | launchd labels `dev.snowline.<svc>` | child processes of the `snowline deploy` process. No launchd label. Stopped at the end unless `--keep`. |
+| Environment | `~/.config/snowline/<svc>.env`, plist variables | `staging/env/<svc>.env`, written fresh on each run from templates in the deploy package (§5). Nothing from the hub's env files is copied, so no token can leak in by accident. Each staging process is started with **only** that file's variables plus a short fixed list (`HOME`, `PATH`, `LANG`, `TMPDIR`); nothing is inherited from the shell that ran `snowline deploy` (§5.3). |
+| Postgres role | `seanlynch` (the only role; local connections are `trust`) | `snowline_staging`, a role that can connect only to `_staging` databases (§5.3). Staging processes run with `PGUSER=snowline_staging`. |
+| Processes | launchd labels `dev.snowline.<svc>` | child processes of the `snowline deploy` process. No launchd label, so nothing collides with the live labels. Stopped at the end unless `--keep`. |
 | Platform state file | `~/Library/Application Support/Snowline/platform/registered-plugins.json` | `SNOWLINE_PLATFORM_STATE_FILE=staging/state/registered-plugins.json` (without it, staging would overwrite the hub's file) |
 | Musher run workspaces | `~/.snowline/musher/runs` | `MUSHER_RUNS_ROOT=staging/musher-runs` |
 | Logs | `~/Library/Logs/snowline-<svc>.log` | `staging/logs/<run id>/<svc>.log` |
@@ -339,10 +492,10 @@ memory, sdk), `snowline-pm`, `snowline-musher` and `snowline-marketing`.
 | pm | GitHub reconcile and mirror sweep loop | GitHub REST: imports issues, closes issues, files pending mirror rows | `SNOWLINE_PM_RECONCILE_DISABLED=1` **and** no `SNOWLINE_PM_GITHUB_TOKEN*` / `SNOWLINE_PM_BOT_GITHUB_TOKEN*` variables (`gh_config.py`: no token means the mirror stays pending, and a no-token org is skipped) | pending mirror rows, reconcile watermarks |
 | pm | Inline mirror hooks and label sync (after create, update, complete) | GitHub REST | No token. The smoke test's item also goes on a scope with no repo link (§7). | none |
 | pm | Recurring-work scheduler | mints items locally, then mirrors them | `SNOWLINE_PM_SCHEDULER_DISABLED=1` (keeps runs deterministic; see §1 question 10) | due schedules |
-| pm | Provider surface for Musher's watcher | inbound only | Nothing polls it: staging Musher has no provider URL. | dispatch marks |
+| pm | Provider surface for Musher's watcher | inbound only | Polled only by staging's own Musher, and only if question 16 is answered yes; dispatch is paused in the restored data first (§5.2), so nothing can be claimed. The hub's Musher polls the hub's gateway and cannot reach a loopback port it was never given. | dispatch marks, dispatch flags on open items |
 | musher | Drain loop | runs `claude` on each queued run: clones the repo, pushes a branch, `gh pr create` | Queued runs cancelled in §5.2. `MUSHER_ENABLED=1` stays on, because the smoke test needs one run. | **queued runs**: the restored copy would otherwise start real work against real repos |
-| musher | Work-item watcher | polls `MUSHER_PROVIDER_URL` and creates runs | `MUSHER_PROVIDER_URL` unset (it is also unset in the hub's plist today) | none |
-| musher | A run's own tools (`git push`, `gh`) | GitHub, with the host's credentials | `GH_CONFIG_DIR` pointing at an empty directory, and `GIT_CONFIG_GLOBAL` pointing at a config with no credential helper. The carrier inherits the service environment (`carrier.py`), so a test run cannot authenticate to GitHub. The run's MCP set is fixed to staging's gateway by `--strict-mcp-config`. | none |
+| musher | Work-item watcher | polls `MUSHER_PROVIDER_URL` and creates runs | The hub's plist has set this to the hub gateway since 2026-12-25, so the watcher is live on the hub. In staging (question 16, recommended): set to the **staging** gateway `http://127.0.0.1:8950`, with dispatch paused in staging's PM data before boot, so the watcher polls and claims nothing. If question 16 is answered no: unset, and the watcher path is a stated coverage gap. Never the hub's URL: the pre-boot guard refuses it (§5.3). | none in Musher's store; the flags live in pm |
+| musher | A run's own tools (`git push`, `gh`) | GitHub, with the host's credentials | Five variables in staging Musher's environment, which the carrier passes to the run (`carrier.py`): `GH_CONFIG_DIR` pointing at an empty directory; `GIT_CONFIG_GLOBAL` pointing at an empty file; `GIT_CONFIG_NOSYSTEM=1`; `GIT_TERMINAL_PROMPT=0`; `GIT_SSH_COMMAND=/usr/bin/false`. Checked on the mini on 2026-12-25: with an empty `GH_CONFIG_DIR`, `gh auth status` reports not logged in; with only `GIT_CONFIG_GLOBAL` emptied, git still resolves `credential.helper=osxkeychain` from Xcode's system gitconfig and the login keychain holds a `github.com` entry, so an https push **would** authenticate; adding `GIT_CONFIG_NOSYSTEM=1` leaves no helper. A private key file exists in `~/.ssh`, which neither git override touches, hence `GIT_SSH_COMMAND`. Not checked: whether an ssh agent reachable from a run could be used some other way. The run's MCP set is fixed to staging's gateway by `--strict-mcp-config`. | none |
 | musher | After-run branch and PR lookup | `git ls-remote` on the run's repo, `gh` only for GitHub slugs | The test repo is a local path, so there is no `gh` call (`engine.py`: "a repo with no derivable GitHub slug ... gets no PR lookup at all"). | none |
 | marketing | Store watch | App Store Connect, then files PM items through the gateway | `MARKETING_STORE_WATCH` unset (its own switch; it does not depend on `MARKETING_ENABLED`) and `MARKETING_ASC_CREDENTIALS` unset (adapter dormant) | outbox rows in store-watch state, drained only by a poll |
 | marketing | Publish verbs | App Store Connect | Only on an explicit call, which the smoke test never makes. They fail without credentials. | none |
@@ -373,8 +526,17 @@ code):
   `sweep_orphans`, which fails them at boot. That sweep only touches the
   database. Process kills only target processes the staging musher started
   itself, by its own run ids.
-- pm, marketing: nothing beyond the environment switches. Their pending rows
-  can only be acted on by loops or credentials that are absent.
+- pm: set the dispatch pause (`dispatch_controls`, `paused = true`, reason
+  "staging copy"), so staging's own watcher claims nothing (question 16).
+  Otherwise nothing beyond the environment switches.
+- marketing: nothing beyond the environment switches. Its pending rows can
+  only be acted on by loops or credentials that are absent.
+
+**Known coverage gap.** Because every replication subscription is
+deactivated, the smoke test's writes do not travel the outbox path with an
+active stream, which is what the hub runs. Staging proves a build boots,
+migrates and serves on real data; it does not prove replication delivery
+still works.
 
 The pass also records each store's `alembic_version`, which is the
 "before" in `build.json`. It adds no marker table or column: the copy is
@@ -390,6 +552,41 @@ exactly the hub's.
   - any database URL names a database without `_staging`;
   - any variable name matches `TOKEN`, `SECRET` or `CREDENTIALS`;
   - `SNOWLINE_AUTOCUT_HOME` or `SNOWLINE_PLATFORM_STATE_FILE` is missing.
+- **That guard is not enough by itself.** It screens only the values that
+  were rendered. A variable that is not set falls back to the service's
+  built-in default, and the defaults are the live ones: for example
+  `DEFAULT_DATABASE_URL = "postgresql+psycopg:///snowline_musher"` and
+  `DEFAULT_SNOWLINE_MCP_URL = "http://100.81.176.75:8850/mcp"` in
+  `snowline_musher/config.py`. The templates ship with the deploy package
+  the hub already runs, and the staged code is newer. A build that renames
+  or adds a database or URL variable would therefore start a staging
+  service against the **live** database and migrate it with untested code,
+  which is the failure this spec exists to prevent. Further protections
+  (all Proposal):
+  - **Empty environment.** Staging processes start from nothing but their
+    rendered file and the fixed list in §4, so a variable in the shell that
+    ran the deploy cannot leak in.
+  - **A database role that cannot reach live data (Proposal).** Staging
+    processes connect as `snowline_staging` (`PGUSER`, which applies to any
+    database URL that names no user, including a built-in default). That
+    role owns the `_staging` databases, and `CONNECT` on the six live
+    databases is revoked from `PUBLIC`, so a fallen-back default URL fails
+    to connect and the service fails to boot. The live services connect as
+    `seanlynch`, which owns the live databases and is unaffected. One-time
+    setup: `CREATE ROLE`, six `REVOKE CONNECT ... FROM PUBLIC`. Read on
+    2026-12-25: the cluster has one role (`seanlynch`) and `pg_hba.conf`
+    trusts all local connections, so a new role needs no password.
+    **Unverified:** that every service's URL handling honours `PGUSER`, and
+    that revoking `PUBLIC` connect breaks no other tool on the mini (the
+    backup job runs as `seanlynch`). Build item 3 tests both.
+  - **A check after boot.** The deploy reads `pg_stat_activity` and fails
+    the run if any staging process id holds a connection to a database not
+    ending in `_staging`. This only detects; the role is what prevents.
+  - A non-database default (a URL) is caught the same way in spirit: the
+    guard requires every URL and database variable named in a per-service
+    required list to be present, and the staged code's test suite carries a
+    test that fails when a service's config module gains a URL or database
+    default that the list does not name.
 - **After boot**, the deploy reads the **hub's** `GET /plugins`
   (read-only) and fails the run if any registered `base_url` names a
   staging port. It also confirms that the staging platform's `/plugins`
@@ -434,7 +631,8 @@ The first failure stops the run, and later steps are marked `not run`.
    code's head.
 3. **Write a scope.** `platform__create_scope` creates
    `staging-smoke/run-<run id>`. The scope has no repo link, so nothing
-   could mirror even if a token were present.
+   could mirror even if a token were present. (Unverified: whether a
+   `staging-smoke` org scope must exist first. If so the step creates it.)
 4. **Write a work item.** `pm__create_work_item` on that scope with title
    `staging smoke <nonce>`, `origin=ai_generated`.
 5. **List it.** `pm__list_work_items` on the scope must return the item
@@ -444,7 +642,9 @@ The first failure stops the run, and later steps are marked `not run`.
    with a non-empty body.
 7. **Other plugins, read-only.** `governance__list_decisions` (limit 1),
    `memory__memory_digest`, `marketing__store_status` (it must say
-   dormant), and `musher__list_runs` (no queued runs may remain). The
+   dormant), `musher__list_runs` (no queued runs may remain) and, if
+   question 16 is yes, `musher__dispatch_status` (the provider state must
+   read `paused`). The
    dashboard: `GET /ui` must return 200, and one hashed asset it references
    must also return 200.
 8. **A small Musher run.**
@@ -455,7 +655,14 @@ The first failure stops the run, and later steps are marked `not run`.
      - `model="haiku"`, `timeout_s=300`;
      - this objective: *"Use the snowline MCP server to read work item
        `<id>`, write its title into `SMOKE.md`, commit it to your run
-       branch and push it."*
+       branch and push it. Do not open a pull request: this repository
+       has no GitHub remote."*
+   - Musher's standing build prompt tells every run to open a pull request
+     with `gh pr create` (`prompt.py`), and `gh` is blocked here. The pass
+     rule below does not need a pull request, but it does depend on the run
+     ending `succeeded` after that step cannot work. Build item 6 must
+     confirm it on the first live run; if runs fail on it, the smoke run
+     needs a run kind or prompt variant with no pull-request step.
    - Poll `musher__get_run` until a terminal state.
    - **Pass:** state `succeeded`, and `git -C <bare repo> show
      <branch>:SMOKE.md` contains the nonce.
@@ -482,19 +689,32 @@ restarting musher kills its runs.
 
 **Proposal.**
 
-- **Pause.** Promotion first writes a pause marker,
-  `~/.config/snowline/musher.paused`. It holds the deploy's process id and
-  an expiry time: the waiting limit plus 30 minutes, so a deploy that
-  crashes cannot pause Musher forever. While the marker is valid, musher's
-  drain loop starts no queued run and its watcher dispatches nothing new.
-  Runs already going continue. Musher's `/health` reports `paused` and the
-  number of running runs. This is new musher code (§13 item 2); musher has
-  no pause today.
+- **Pause, in two parts.** A pause for watcher claims already exists and is
+  reused; only the second part is new code.
+  - *Watcher claims: PM's dispatch pause.* Promotion calls
+    `pm__pause_dispatch` on the hub with a reason naming the build. From
+    then on no runner, on any machine, claims a new item; runs already
+    started finish. Promotion first reads `pm__dispatch_status`. If
+    dispatch was already paused (by you, say), promotion leaves it paused
+    at the end; it resumes only a pause it set itself, and it records which
+    in the promotion journal (§8.2). PM's pause has no expiry, so a deploy
+    that dies would leave dispatch paused: the journal is what lets the
+    next `snowline deploy` see that and resume it.
+  - *Runs already in Musher's queue: a drain hold (new, small).* PM's pause
+    does not stop Musher's own queue from starting a run that was queued by
+    hand through `start_run` or the REST surface (provider contract §3.4;
+    `watcher.py` is the only reader of the pause). Promotion therefore also
+    writes `~/.config/snowline/musher.hold`, holding the deploy's process id
+    and an expiry (the waiting limit plus 30 minutes, so a dead deploy
+    cannot hold Musher forever). While it is valid, the drain loop starts
+    no queued run. Musher's `/health` and `dispatch_status` report the
+    hold. This is the only new Musher code (§13 item 2).
 - **Wait.** Poll the hub's `GET /runs?state=running` until it is empty.
 - **Limit: 2 hours.** A run's default timeout is 3600 seconds
   (`DEFAULT_TIMEOUT_S`), so with dispatch paused a normal queue empties
   within the limit. A run started with a longer timeout (up to a week is
-  allowed) hits the limit. Then promotion removes the marker, records
+  allowed) hits the limit. Then promotion resumes dispatch (if it paused
+  it), removes the drain hold, records
   outcome `deferred` with the run id, files it (§10), and tries again at
   the next trigger with the same staged build, provided `origin/main` has
   not moved. If it has moved, the next trigger stages a new build.
@@ -502,30 +722,53 @@ restarting musher kills its runs.
   `snowline deploy --cancel-runs`, typed by you, cancels the running runs
   and proceeds.
 - The alternative, waiting without pausing for a natural gap between runs,
-  may never find one when the watcher keeps the queue full.
+  may never find one when the watcher keeps the queue full. With the
+  watcher on, that is today's behaviour, not a future one.
+- **Runs on other machines.** PM's pause covers every runner. The wait in
+  this section only watches the hub's own Musher. A run on another machine
+  (none exists yet) would lose its Snowline calls during the restart; when
+  a second runner exists, the wait must poll each registered runner.
 
 ### 8.2 Promotion steps
 
-1. Write the pause marker and wait for idle (§8.1).
+0. Read the hub again and refuse if it changed since staging (§3 step 0).
+   Open the **promotion journal**,
+   `staging/journal/<build id>.json`, and write to it before each step
+   below: the step, what was set (pause, holds, locks) and what the hub
+   looked like before. If the deploy process dies mid-promotion (a crash, a
+   logout, a reboot), the markers expire but the new code may be up
+   unchecked. The next `snowline deploy` of any kind reads an unfinished
+   journal first and finishes it: it runs the hub health check and either
+   completes the promotion (clearing what the journal says was set) or
+   reports `needs_attention`. It does not roll back on its own after an
+   unknown gap, because replication may have flowed (§8.5).
+1. Pause dispatch, set the drain hold and wait for idle (§8.1).
 2. Take `autocut.lock` (the same `flock` auto-cut uses). A cut in flight
-   (about 5 minutes) is waited for. Holding the lock means no cut starts
-   during the restart. That matters because a platform restart during a
-   cut leaves the train half-published (`docs/ops/hub-daemons.md`).
+   (about 5 to 6 minutes) is waited for. Holding the lock means no cut
+   starts during the restart. That matters because a platform restart
+   during a cut leaves the train half-published
+   (`docs/ops/hub-daemons.md`). The **staging phase takes the same lock**
+   for its build-and-boot steps and is skipped while a cut is running: a
+   dashboard build, six more services and a model run on top of a cut's
+   test run is too much for an 8 GiB machine.
 3. If the build is migration-crossing (§3), set the replication hold and
    take the pre-deploy dump (§8.5).
 4. For each repo: fast-forward to the staged commit and run
    `uv sync --frozen` (§3). Swap the dashboard bundle.
-5. Restart the services with `snowline-restart`, all six, platform last,
-   using a 180-second health budget for any service in `migrations`.
+5. Restart the services (the deploy package's own restart, §2.6), platform
+   last, using a 180-second health budget for any service in `migrations`.
+   Which services: all six, or only those whose repository or locked
+   dependencies changed, per question 14.
 6. Run the hub health check (§8.3).
 7. **Pass:**
    - clear the replication hold;
-   - delete `dashboard/dist.previous` at the next successful deploy, not
-     now;
-   - release the locks and remove the pause marker;
-   - write the report.
+   - keep `staging/previous/dashboard-dist` until the next successful
+     deploy replaces it;
+   - release the locks, remove the drain hold and resume dispatch if this
+     deploy paused it;
+   - close the journal and write the report.
 8. **Fail:** roll back (§8.4, §8.5), run the health check again, release,
-   report and file.
+   quarantine the build (question 11), report and file.
 
 ### 8.3 Hub health check
 
@@ -534,7 +777,9 @@ restart, all of the following hold:
 
 - each service's own `/health` returns 200;
 - the platform's `/health` returns 200;
-- the platform's `GET /plugins` lists all six services, each `up`.
+- the platform's `GET /plugins` lists at least the six services of the
+  mini, each `up` (another plugin, such as the MacBook's `walkthrough`, is
+  ignored).
   `degraded` is accepted only when every reason is `peer X not delivering
   for …`, which is the same rule auto-cut's health gate uses: the MacBook
   being asleep must not roll back a deploy;
@@ -555,9 +800,11 @@ sync's `reverted` rule.
   checkout has no changes to tracked files (checked in §3), so nothing is
   lost. `main` is left behind `origin/main`, which is true: the hub is not
   running main's head. Auto-cut stays gated until the next good deploy, as
-  it should.
-- `uv sync --frozen`, swap `dist.previous` back, restart all six, then run
-  the health check again.
+  it should. Because `origin/main` is still ahead, the timer would stage
+  the same build again at its next tick; the quarantine of question 11 is
+  what stops that.
+- `uv sync --frozen`, move `staging/previous/dashboard-dist` back, restart
+  the services that were restarted, then run the health check again.
 - If the rollback's health check also fails, the outcome is
   `needs_attention` and you are needed (§10).
 
@@ -587,7 +834,7 @@ The options:
 | Option | What happens on a failed health check after a migration | Cost |
 |---|---|---|
 | A. Roll forward only (stack sync's posture) | The hub stays as it is. You are paged and fix it forward. | The hub can stay down for hours, which is the outcome this item exists to prevent. Musher cannot fix it, because Musher runs from the broken hub. |
-| **B. Restore from a pre-deploy dump, under a replication hold (recommended)** | Promotion dumps only the migration-crossing stores just before the restart. On failure: stop the services, restore those stores, roll the code back (§8.4), restart, and check again. | New code: a hold switch in the SDK and pm (below). About 15 seconds of `pg_dump` per deploy at today's sizes. Replication lags by the length of the deploy, a few minutes. **Writes made to the hub between the dump and the rollback are lost.** The window is bounded by the health budget, a few minutes, and Musher is paused during it. Held outbox rows are saved to a file before the restore, so those writes can be replayed by hand. |
+| **B. Restore from a pre-deploy dump, under a replication hold (recommended)** | Promotion dumps only the migration-crossing stores just before the restart. On failure: hold the services, restore those stores, roll the code back, release the hold, and check again, in the order given under "The rollback sequence" below. | New code: a hold switch in the SDK and pm (below). About 15 seconds of `pg_dump` per deploy at today's sizes. Replication lags by the length of the deploy, a few minutes. **Writes made to the hub between the dump and the rollback are lost.** The window is bounded by the health budget, a few minutes. Musher is paused during it, but the remote surface, agent sessions and marketing's loop are not, and a write that touched a restored store and an unrestored one is left half there. Question 12 (the gateway refuses writes during the hold) closes that. Held outbox rows are saved to a file before the restore, so those writes can be replayed by hand. |
 | C. Backward-compatible migrations only (expand/contract, `deploy-continuity.md` §5, issue #60) | Code rollback without touching the database. The old code tolerates the newer schema. | A lasting discipline on every migration. Boot must also be changed so that old code does not refuse an unknown newer revision, which weakens a safety check. Staging could test it by booting the previous code against the migrated copy, but today that test would always fail (first fact above). |
 
 **Recommendation: B now, and keep C as the later goal it already is in
@@ -616,6 +863,46 @@ is needed.
 Builds that are not migration-crossing skip the hold and the dump
 entirely, so most deploys pay nothing.
 
+**The rollback sequence (Proposal).** "Stop the services, restore, roll
+back, restart" cannot be done as four plain steps on the hub. The four
+daemons come back within about 10 seconds of being stopped and cannot be
+unloaded without sudo (§2.1). In the naive order the new code would start
+again during the restore and migrate the restored database a second time;
+with the code rolled back first, the old code would crash-loop on the
+newer schema and could connect in the middle of the restore. The sequence
+that works:
+
+1. **Set the service hold**, `~/.config/snowline/service.hold`: the
+   deploy's process id, an expiry, and the list of held services. New code
+   in `run-service.sh` (the wrapper the four daemons already run): while a
+   valid hold names its service, the wrapper waits and logs instead of
+   starting uvicorn. The daemon plists do not change, so no sudo is
+   needed, and the wrapper is read fresh at every start. An expired hold is
+   ignored, so a dead deploy cannot keep the hub down.
+2. **Stop what will be restored or rolled back.** SIGTERM the daemons;
+   launchd starts their wrappers again, and the wrappers wait on the hold.
+   For the two per-user agents (musher, marketing), `launchctl bootout` in
+   `gui/501`, which needs no sudo.
+3. **Confirm nothing is connected** to the stores being restored
+   (`pg_stat_activity`), other than the deploy itself. If a connection
+   remains (an agent's `psql`, for example), wait briefly, then report
+   `needs_attention` without restoring; never force-drop.
+4. **Save the held outbox rows** (as described under the replication
+   hold above), then **restore** each crossing
+   store with `pg_restore --clean --if-exists --single-transaction` into
+   the existing database, so a failed restore leaves the database as it
+   was and never half-restored. `dropdb` is not used.
+5. **Roll the code back** (§8.4: reset, `uv sync --frozen`, dashboard).
+6. **Clear the service hold.** The waiting wrappers start the old code on
+   the restored schema; `launchctl bootstrap` loads the two agents again.
+7. Run the hub health check, then clear the replication hold.
+
+The alternative with no wrapper change is "code back first, then one
+single-transaction restore, accepting that the old code crash-loops until
+the restore commits". It works only if no crash-looping service holds a
+connection at the wrong moment, which cannot be guaranteed; it is the
+fallback if the wrapper change is not wanted.
+
 ## 9. Who triggers it, and what changes for unattended work
 
 **Commands (proposal).** These live in the platform CLI, as a `deploy`
@@ -630,7 +917,11 @@ orchestration through `Runner`.
 - `snowline deploy status` is read-only: last report, locks, pause and hold
   markers.
 - `snowline deploy down` stops a kept staging instance.
-- Flags for you only: `--skip-staging`, `--cancel-runs`.
+- `snowline deploy clear <build id>` lifts a quarantine (question 11).
+- Flags for you only: `--skip-staging`, `--cancel-runs`. "For you only" is
+  a convention plus an audit record (question 9): every use is written to
+  the report and filed. Nothing technical stops an agent session on the
+  mini from typing them.
 
 **Automatic (proposal, after about five clean manual runs).** A per-user
 LaunchAgent, `dev.snowline.deploy`, runs `snowline deploy --auto` every 15
@@ -638,6 +929,9 @@ minutes, installed like the backup agent (no sudo). `--auto` runs only when
 `~/.config/snowline/deploy.enabled` exists and `deploy.disabled` does not
 (the same two-marker convention as auto-cut). It does nothing unless some
 repo's `origin/main` is ahead of the hub. It takes its own `deploy.lock`.
+It also does nothing for a quarantined build (question 11), and it only
+fast-forwards, with no staging and no restart, when nothing that runs
+changed (question 14).
 
 It must run in `gui/501` because of the Musher test run (§4). It cannot
 run inside the platform process as auto-cut does, because promotion
@@ -647,10 +941,24 @@ restarts the platform and would kill itself.
 would itself be "in flight", so the deploy would wait on it forever. If the
 wait were skipped, the musher restart would kill the run.
 
-**Today**, by `musher.md` §3 and §6: a Musher build run opens a pull
-request and never merges; a review run follows; the pull request waits for
-you. After you merge, an agent session deploys by hand (decision 9ce14c69:
-agents deploy the hub continuously).
+**Today (2026-12-25).** Musher's watcher is on for the hub runner. A
+Musher build run opens a pull request and a review run follows; Musher
+itself does not merge (`musher.md` §3 and §6). On the first two
+watcher-dispatched items an agent session did the rest: it fixed the
+review's findings, ran the tests, merged, and deployed by hand (decision
+9ce14c69: agents deploy the hub continuously).
+
+**What the owner decided on 2026-12-25**, both on snowlinedev:
+
+- Decision 6f90a4fa: a Musher pipeline may go through to the merge without
+  him, on a passing agentic review. It does not cover deploying.
+- Decision b863a6c1: specs get an agentic review and then his own, and are
+  never merged unattended.
+
+The pipeline that will do the merging, and later the deploying, is being
+specified in the Musher workflows spec (draft, snowlinedev/snowline-musher#73).
+Its deploy step is this spec's `snowline deploy`; that spec says its
+deploy step is blocked until this one is built.
 
 **Once staging exists:**
 
@@ -663,13 +971,27 @@ agents deploy the hub continuously).
 
 **What still needs you:**
 
-- Merging Snowline's own pull requests. Staging proves a change does not
-  brick the hub; it does not prove the change is right. Letting Musher
-  merge is a separate decision and out of scope here.
+- Merging is **no longer** on this list as a general rule (decision
+  6f90a4fa). Staging proves a change does not brick the hub; it does not
+  prove the change is right, and from now on the agentic review is what
+  stands in for you there. The consequence for staging is question 15:
+  once Musher merges and the timer deploys, a change to the deploy package,
+  to staging's environment templates and kill switches, to the §5.2 data
+  pass, or to `ops/hub/` could reach the hub with no human step.
+  Recommended there: pull requests touching these paths always wait for
+  you. The path list, owned by this spec:
+  - `src/snowline_platform/deploy/**` (the package this spec adds),
+    including its environment templates and required-variable lists;
+  - `ops/hub/**` (service wrappers, backup script, daemon plists);
+  - the replication hold and service hold readers in the SDK, pm and
+    `run-service.sh`;
+  - Musher's drain hold and its run guard and envelope.
+- Specs, including this one (decision b863a6c1).
 - Any `needs_attention` outcome: a rollback whose health check also failed.
 - A deferral caused by a run longer than 2 hours, if you want it cleared
   sooner.
-- Using `--skip-staging` or `--cancel-runs`.
+- Using `--skip-staging` or `--cancel-runs`, and clearing a quarantine.
+- Every deploy-failure item, if question 13 is answered yes.
 - Changes to the deploy machinery itself. The deploy runs from the hub's
   current, known-good platform code, so a broken change to `deploy/` is
   promoted by the old code and only shows at the next deploy. The failure
@@ -685,21 +1007,29 @@ agents deploy the hub continuously).
     migrations, and log paths.
   - `deploy-history/` gets an entry for each run whose outcome differs from
     the previous run's, the same pattern as `autocut-history/`.
-  - Outcomes: `noop`, `passed_promoted`, `staging_failed`, `backup_stale`,
-    `deferred`, `rolled_back`, `needs_attention`, `skipped_staging`,
+  - Outcomes: `noop`, `no_runtime_change`, `passed_promoted`,
+    `staging_failed`, `backup_stale`, `hub_changed`, `deferred`,
+    `rolled_back`, `needs_attention`, `quarantined`, `skipped_staging`,
     `locked`.
 - **Standby panel.** The hub platform reads the report from disk into a new
   `hub.deploy` block on `GET /standby` and `health.standby`, beside
   `hub.autocut`. The dashboard's Standby page shows it as a row: last
   deploy, outcome, build, and a link to the PM item. You see it where you
   already look for hub readiness.
-- **A PM work item.** Every outcome except `noop`, `passed_promoted` and
-  `locked` files a bug on `snowlinedev/snowline` through the **hub's**
-  gateway (`origin=ai_generated`). The title is
+- **A PM work item.** Every outcome except `noop`, `no_runtime_change`,
+  `passed_promoted`, `quarantined` and `locked` files a bug on
+  `snowlinedev/snowline` through the **hub's** gateway
+  (`origin=ai_generated`). Recommended (question 13): the item is marked
+  `human_owned` (`pm__set_human_owned`) and is never flagged for dispatch,
+  so Musher's watcher cannot claim it and try to repair a failed deploy of
+  the hub it runs on. The title is
   `Deploy <build id>: <outcome> at <step>`. The body holds the error, the
   log path and the commits.
-  - It is one item per build: a later failure of the same build adds a note
-    rather than a new item. A later success of the same build completes it.
+  - It is one item per build. A failed build is quarantined (question 11),
+    so the timer does not fail it again; a later run of the same build
+    happens only after you clear it, and then adds a note
+    (`pm__add_work_item_note`) rather than a new item. A later success of
+    the same build completes it.
   - It shows in `pm__briefing` and `whats_next` like any bug.
   - If the hub is unreachable (a `needs_attention` rollback), filing is
     retried at each trigger. Meanwhile the hub being down is already
@@ -716,8 +1046,8 @@ deploy process against the hub.
 | Disk, databases | Newest dumps of all six stores: 15.3 MB compressed (pm 8.7 MB, governance 5.9 MB, memory 0.6 MB, the rest under 0.1 MB each). The whole Postgres data directory: 271 MB, of which `base/` (every database in the cluster) is 189 MB. | One more copy of the six stores: under 189 MB. I could not measure the size of each store without querying the live server. |
 | Disk, code | Hub virtual environments: platform 82 MB, pm 83 MB, musher 104 MB, marketing 105 MB. Dashboard `node_modules`: 126 MB. | About 0.5 GB for the staging worktrees, virtual environments and `node_modules`, kept between runs so later runs are incremental. |
 | Disk, free | 29 GiB free on the system volume (`df`). The existing local backup folder is 1.6 GB. | Under 1 GB in total. |
-| Memory | The mini has 8 GiB. The hub's six service processes use about 50–115 MB each (`ps`). | About 0.5 GB more while staging runs, plus the dashboard build (`tsc` and `vite`). It is worth watching on an 8 GiB machine. |
-| Time | Backup dumps of all six stores: about 15 seconds. An auto-cut (tests, builds, smoke test, publish): about 5 minutes. | Estimated, not measured: restore under a minute; `uv sync` with a warm cache, tens of seconds per repo; `npm ci` and build, 1–2 minutes; boot and migrate, under 3 minutes; API steps, seconds; Musher test run, 1–3 minutes. **About 5–10 minutes per staging run.** Promotion adds the Musher wait (0 to 2 hours), about 15 seconds of dumps when migrations cross, and the restart plus two health checks (2–4 minutes). |
+| Memory | The mini has 8 GiB. The hub's six service processes use about 50–115 MB each (`ps`). | About 0.5 GB more while staging runs, plus the dashboard build (`tsc` and `vite`). It is worth watching on an 8 GiB machine, which is why staging takes `autocut.lock` and never overlaps a cut (§8.2). It can still overlap live Musher runs (up to 2 at once). |
+| Time | Backup dumps of all six stores: about 15 seconds. An auto-cut (tests, builds, smoke test, publish): about 5 to 6 minutes. | Estimated, not measured: restore under a minute; `uv sync` with a warm cache, tens of seconds per repo; `npm ci` and build, 1–2 minutes; boot and migrate, under 3 minutes; API steps, seconds; Musher test run, 1–3 minutes. **About 5–10 minutes per staging run.** Promotion adds the Musher wait (0 to 2 hours), about 15 seconds of dumps when migrations cross, and the restart plus two health checks (2–4 minutes). |
 | Money | — | One small `haiku` Musher run per deploy. Not measured. |
 
 ## 12. Out of scope
@@ -729,8 +1059,11 @@ deploy process against the hub.
   make rollback faster, but it needs a sudo change to the system daemon
   plists and changes auto-cut's assumptions.
 - Zero-downtime deploys (`deploy-continuity.md` layers 3 and 4).
-- Letting Musher merge pull requests, or any rule for which items may be
-  merged automatically.
+- How Musher merges pull requests and which may merge unattended. That is
+  decided (6f90a4fa, b863a6c1 on snowlinedev) and is specified in the
+  Musher workflows spec (snowlinedev/snowline-musher#73). This spec only
+  supplies the list of paths that should always wait for the owner
+  (question 15, §9).
 - Scrubbing the copied data (**Decided**: same machine, same owner).
 - Exposing staging on the tailnet or the dashboard to other machines. Use
   `--keep` and look at it locally, or use an SSH tunnel.
@@ -744,43 +1077,61 @@ deploy process against the hub.
 1. **Backups skip staging databases.** Add `_staging` to the scratch
    pattern in `ops/hub/snowline-backup.sh` and to the docs. This is tiny,
    and it must land before item 4.
-2. **Musher dispatch pause.** A marker file with an owner process id and
-   an expiry. While it is valid, the drain loop starts no queued run and the
-   watcher dispatches nothing. `/health` reports `paused` and the number of
-   running runs. Tests cover expiry, so a stale marker is ignored. Repo:
-   snowline-musher.
+2. **Musher drain hold.** A marker file with an owner process id and an
+   expiry. While it is valid, the drain loop starts no queued run.
+   `/health` and `dispatch_status` report the hold and the number of
+   running runs. Tests cover expiry, so a stale marker is ignored. Watcher
+   claims need no new code: promotion uses PM's existing dispatch pause.
+   Repo: snowline-musher.
 3. **Deploy package, model only.** The `build.json` model; resolving
    commits from `origin/main`; the staging layout; env templates for the
-   six staging services; the pre-boot isolation guard (§5.3);
+   six staging services with their required-variable lists; the pre-boot
+   isolation guard (§5.3); the empty-environment launch; the five git and
+   `gh` variables for staging Musher; quarantine state and
+   `deploy clear`; the "nothing that runs changed" path list;
    `snowline deploy stage --dry-run` printing the plan. Pure and unit
-   tested, with no subprocesses. Repo: Snowline.
+   tested, with no subprocesses. Also here: the one-time
+   `snowline_staging` Postgres role and the revoke on the live databases,
+   with a check that the live services and the backup job still connect.
+   Repo: Snowline.
 4. **Restore and neutralise.** Pick the newest complete backup timestamp,
    apply the staleness rule, drop and create the `_staging` databases,
    `pg_restore`, run the §5.2 pass, and record each store's
    `alembic_version`. Integration tests use scratch databases.
 5. **Build and boot staging.** Worktrees at the staged commits,
    `uv sync --frozen`, the dashboard build, starting the six services as
-   supervised child processes, waiting for health, the after-boot check
-   (§5.3), teardown, `--keep`, `deploy down`.
+   supervised child processes, waiting for health, the after-boot checks
+   (§5.3, including the `pg_stat_activity` check), teardown, `--keep`,
+   `deploy down`. Staging holds `autocut.lock` for this phase.
 6. **Smoke test driver.** An MCP client against the staging gateway runs
    steps 2–8 of §7, including the throwaway bare repository and the Musher
    run, and computes migration-crossing. First live run by hand,
-   stage-only.
+   stage-only. That run must confirm two things read but not tested: the
+   test run cannot authenticate to GitHub by https or ssh, and it ends
+   `succeeded` although `gh pr create` cannot work.
 7. **Reports and failure filing.** `deploy-report.json` and history; the
    `hub.deploy` block on `/standby` and the Standby panel row (dashboard);
-   PM item filing, one item per build.
-8. **Promotion, code-only path.** Pause and wait (§8.1), `autocut.lock`,
-   fast-forward, `uv sync`, dashboard swap, `snowline-restart` with the
-   longer budget, the health check (§8.3), automatic code rollback (§8.4).
+   PM item filing, one item per build, human-owned if question 13 is yes.
+8. **Promotion, code-only path.** The re-read of the hub and the promotion
+   journal with its recovery on the next run (§8.2 step 0); pause, drain
+   hold and wait (§8.1); `autocut.lock`; fast-forward; `uv sync`; dashboard
+   swap with the previous tree kept under the staging root; the deploy
+   package's own restart with the longer budget; the health check (§8.3);
+   automatic code rollback (§8.4); quarantine on failure.
    This path refuses migration-crossing builds until item 10 lands, with
    outcome `needs_attention` and a message saying so.
 9. **Replication hold.** The marker, read by the SDK delivery loop (skip)
    and the ingest route (503 with `Retry-After`), and by pm's mirror hooks
-   and reconcile loop (skip). Includes the expiry. Repos: Snowline (SDK)
-   and snowline-pm. An SDK pin bump in pm follows.
-10. **Promotion across migrations.** The pre-deploy dump of crossing stores
-    under the hold; rollback by saving the held outbox rows, restoring, and
-    rolling the code back; clearing the hold after the old code is healthy.
+   and reconcile loop (skip). Includes the expiry. If question 12 is yes,
+   the gateway also refuses writing tool calls while the hold is set.
+   Repos: Snowline (SDK, gateway) and snowline-pm. An SDK pin bump in pm
+   follows.
+10. **Promotion across migrations.** The service hold in `run-service.sh`
+    (with its expiry); the pre-deploy dump of crossing stores under the
+    replication hold; the rollback sequence of §8.5 (hold, stop, confirm no
+    connections, save the held outbox rows, single-transaction restore,
+    code back, release); clearing the replication hold after the old code
+    is healthy.
 11. **Rollback drill.** A `--drill-fail-health` flag, for you only, forces
     the §8.3 check to fail after promotion. Run it once for a code-only
     build and once for a migration-crossing build on the real hub, at a
@@ -809,14 +1160,32 @@ deploy process against the hub.
   those files. The table in §5.1 does not rely on either value.
 - **The offsite copy.** Confirmed only through the backup log's `uploaded`
   lines. I did not list the bucket.
-- **The GitHub block for the test run.** That `GH_CONFIG_DIR` and
-  `GIT_CONFIG_GLOBAL` overrides leave a Musher test run with no GitHub
-  credentials is the intended effect. Item 6 must test it.
+- **The GitHub block for the test run.** Checked by hand on the mini on
+  2026-12-25 (§5.1): `gh` is logged out under an empty `GH_CONFIG_DIR`, and
+  git resolves no credential helper only when `GIT_CONFIG_NOSYSTEM=1` is
+  set as well. Not checked: the same from inside a real Musher run, ssh
+  agent behaviour, and whether auto mode lets the test run push to a local
+  bare repository. Item 6 must test them.
+- **The staging database role.** That `PGUSER` reaches every service's
+  connection, and that revoking `PUBLIC` connect on the live databases
+  breaks nothing else on the mini. Read, not run.
+- **The service hold.** That a wrapper waiting on a hold is treated by
+  launchd as a running job for as long as needed. It is how the wrapper's
+  existing waits for Postgres and the tailnet address already behave, but
+  those are bounded at minutes.
+- **Each service's reported commit.** §3 step 0 assumes `/health` on all
+  six services reports the running commit. Not checked for each.
+- **`pg_restore --clean --single-transaction` on these databases.** Not
+  run.
 - **Timings and cost.** How long a restore, a dashboard build and a `haiku`
   Musher run take, and what the run costs. Measuring them would have meant
   running them.
 - **Old code against a newer schema.** That it fails to boot is inferred
   from reading `command.upgrade(cfg, "head")`, not tested.
-- **Musher's watcher plans.** The hub's musher plist sets no
-  `MUSHER_PROVIDER_URL`, so its watcher is dark today. I do not know when it
-  will be turned on. §8.1 assumes it will be.
+- **Staging Musher's watcher against a paused staging PM** (question 16).
+  The hub's watcher has been on since 2026-12-25; that a staging watcher
+  claims nothing when the restored data is paused follows from the
+  provider code (nothing is served while paused) and is not tested.
+- **Other plugins.** Only the six services on the mini are covered. The
+  MacBook's `walkthrough` plugin registers with the hub and is neither
+  staged nor restarted.
