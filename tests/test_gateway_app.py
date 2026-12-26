@@ -100,6 +100,46 @@ def test_call_round_trips_over_http():
     assert payload == {"plugin": "alpha", "tool": "echo", "echo": "round-trip"}
 
 
+def test_large_tool_arguments_pass_the_gateway_over_http():
+    """A call as large as PM's biggest allowed create (16 MiB of images, about
+    21.4 MiB base64'd) passes the gateway's transport: the MCP library's 4 MiB
+    default body limit would refuse it (snowline-pm#287)."""
+    a = make_stub_plugin("alpha", ["echo"])
+    reg = PluginRegistry()
+    reg.upsert(PluginManifest(name="alpha", base_url="http://alpha", surfaces={"/mcp": "main"}))
+    app = _app_with(reg, InMemoryConnector({"http://alpha/mcp": a}))
+    size = 4 * -(-16 * 1024 * 1024 // 3)
+
+    async def _call(session):
+        return await session.call_tool("alpha__echo", {"value": "A" * size})
+
+    res = anyio.run(_run_against_surface, app, "/mcp", _call)
+    assert res.isError is not True
+    assert len(json.loads(res.content[0].text)["echo"]) == size
+
+
+def test_a_body_over_the_gateway_limit_is_refused():
+    """The limit is raised, not removed: a body past it is answered 413."""
+    from snowline_platform.gateway_app import MCP_REQUEST_BODY_LIMIT
+
+    app = _app_with(PluginRegistry(), InMemoryConnector({}))
+
+    async def _go() -> int:
+        async with gateway_lifespan(app.state.gateway_mounts):
+            async with _asgi_client(app) as http_client:
+                r = await http_client.post(
+                    "http://platform/mcp",
+                    content=b" " * (MCP_REQUEST_BODY_LIMIT + 1),
+                    headers={
+                        "content-type": "application/json",
+                        "accept": "application/json, text/event-stream",
+                    },
+                )
+                return r.status_code
+
+    assert anyio.run(_go) == 413
+
+
 def test_isolation_over_http_shadow_lacks_main_only_tool():
     gov_main = make_stub_plugin("governance", ["record_decision", "get_decision"])
     gov_shadow = make_stub_plugin("governance", ["add_node", "get_decision"])
