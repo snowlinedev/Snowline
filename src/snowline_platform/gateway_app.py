@@ -84,6 +84,16 @@ _MAX_PEEK_BYTES = 1024 * 1024
 # path would need a new (bearer-token) TrustProvider alongside this one.
 _SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
+# The request-body limit on every gateway-served MCP surface. The MCP library
+# refuses bodies over 4 MiB by default (mcp 1.30), but the gateway forwards
+# tool calls whose arguments are legitimately larger: PM takes one image of
+# 4 MiB (about 5.3 MiB base64'd) on `add_attachment` and 16 MiB of images
+# (about 21.3 MiB base64'd) on one `create_work_item`. The gateway must not be
+# the smaller pipe, so this is kept equal to PM's `MCP_REQUEST_BODY_LIMIT` by
+# hand (nothing enforces it); each plugin still enforces its own argument
+# limits (snowline-pm#287).
+MCP_REQUEST_BODY_LIMIT = 24 * 1024 * 1024
+
 
 def surface_route(surface: str) -> str:
     """The platform route a named surface is served at: ROOT_SURFACE → ``/mcp``,
@@ -115,6 +125,7 @@ class _ServerMount:
             app=server,
             stateless=True,
             security_settings=_SECURITY,
+            max_request_body_size=MCP_REQUEST_BODY_LIMIT,
         )
 
     async def asgi(self, scope: Scope, receive: Receive, send: Send) -> None:
