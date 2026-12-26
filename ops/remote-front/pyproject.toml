@@ -19,7 +19,7 @@ dependencies = [
     # handlers (PKCE verified SDK-side), and the bearer 401 middleware. We
     # implement only the `OAuthAuthorizationServerProvider` storage/token seam
     # rather than hand-rolling OAuth (the issue's stated biggest risk).
-    "mcp>=1.2",
+    "mcp>=1.30,<2",
 ]
 
 [project.scripts]
