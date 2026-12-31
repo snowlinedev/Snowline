@@ -261,7 +261,8 @@ with the platform's own routes. A prefix whose first segment is one the
 platform serves — the MCP surface mounts (`/mcp`, `/<surface>/mcp`,
 `/platform/mcp`), `/ui`, `/ui-api`, `/plugins`, `/scopes`, `/milestones`,
 `/surfaces`, `/replication`, `/replication-admin`, `/health`, `/whoami`,
-`/events`, and FastAPI's own docs routes — is refused. Two lines of defense:
+`/events`, and FastAPI's own docs routes — is refused. `/capabilities` joins
+the list when the capability path of §3c is built; it is not reserved today. Two lines of defense:
 the STATIC set `manifest.RESERVED_HTTP_PREFIXES` refuses at validation (422)
 and is kept honest by a test that walks the built app's routes; and the
 registry holds the LIVE set — every top-level segment the built app actually
@@ -394,6 +395,45 @@ only tailnet-reachable port per instance is the platform's; plugins keep
 binding loopback and change nothing. Pairing addresses a peer's plugins as
 `<peer platform_url>/via/<name>` by default (replication-continuity.md §4.1);
 `advertised_base_url` remains the explicit override.
+
+## 3c. Capability calls (approved, not built)
+
+One plugin uses another through a **declared capability**, named for what it
+does and not for the plugin behind it (decisions `39f7e46d`, `fac4b899`). The
+rules are the capabilities spec (governance artifact `e3c55a17`, approved by
+decision `a8cf20e5`); this section says only what the gateway and the manifest
+gain from it. **None of it is built.** Today every call from one plugin to
+another is a tool call by the other plugin's name (§2), or a declared `http`
+prefix (§3a).
+
+- **The call path.** `POST /capabilities/<id>/<call>` at the gateway root, a
+  plain web call and not an MCP tool call (decision `e195824c`). The gateway
+  resolves the provider for the call's scope (`scope-namespace.md` §3a) and
+  forwards the call to the same path on that plugin. A call that names no
+  scope, where its contract allows that, goes to every provider, and each
+  answer comes back tagged with its scopes and the provider's name, not merged
+  (decisions `b9c29dfa`, `a8d5e681`).
+- **The gateway only routes.** It reads a capability's contract file to know
+  that the capability and the call exist, whether the call is about one scope,
+  and what its limits are. It does not check the input or the answer against
+  the contract; that is done when a plugin is built (decision `3af00102`).
+- **No provider is not a provider that is down.** The caller is told which:
+  `no_provider`, or `provider_unavailable` (decision `0a01d383`). §4's
+  route-around stays as it is for tools.
+- **Limits.** A size limit on an answer and a time limit on a call: a platform
+  default, which a call's contract may raise (decision `3f8f2028`).
+- **The manifest's `capabilities` block.** A provider declares what it
+  provides: `"capabilities": [{"id": "work-items", "version": 1}]`. A plugin
+  that names a capability or a version the platform has no contract file for
+  still registers; that capability is not offered. The platform declares its
+  own, Scopes and Milestones, the same way. A platform older than this ignores
+  the block, as it does an unknown key today (§3a), so the platform is deployed
+  first.
+- **`/capabilities` is a platform route** and joins §3a's reserved prefixes.
+  `GET /capabilities` and `GET /capabilities/resolve` are the reads that show
+  what is there.
+
+A plugin's tools for agents stay as they are, under the plugin's name.
 
 ## 4. Health-aware routing
 

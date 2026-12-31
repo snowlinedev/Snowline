@@ -39,6 +39,8 @@ migrate into the running instance later (a straight import).
 - `ancestors(scope) -> [scope, parent, …]` — nearest-first, **HALTING at the
   first `isolated` node and the forest root**. This is the applicability walk
   governance needs; a visited-guard makes a malformed `parent_id` cycle terminate.
+  The climb that finds a capability's provider is a different walk and does not
+  halt at an isolated node (§3a).
 - `tree(root=None) -> nested forest` — `parent_id`-edged, slug-ordered, exposing
   `isolated` on each node. A `root` slug returns that subtree; omitted → the whole
   forest (dangling/None parents are forest roots, so nothing is dropped).
@@ -51,6 +53,27 @@ migrate into the running instance later (a straight import).
 implicit stub creation in the public read path; creation is explicit via
 `create`. (The monolith's `resolve_or_stub` convenience is intentionally *not*
 carried into the platform's read surface.)
+
+## 3a. A scope's capability providers (approved, not built)
+
+From the capabilities spec (governance artifact `e3c55a17`, §6). **None of it
+is built**; today the platform stores nothing about providers.
+
+- **Each scope names its provider.** With each scope the platform keeps which
+  plugin provides each capability, so one scope can keep its work items in PM
+  and another in GitHub issues (decision `733466ed`). A scope that names none
+  uses its parent's, up the tree.
+- **The climb goes through an isolated scope** (decision `ba831880`).
+  Isolation is about which decisions and documents apply, and `ancestors`
+  (§3) still halts at the first isolated node. The climb for a provider is a
+  separate walk that follows `parent_id` to the forest root.
+- **A sole provider needs no naming** (decision `49cff00d`). When no scope on
+  the way up names a provider and exactly one registered plugin provides the
+  capability, that plugin is used. When two or more provide it and none is
+  named, there is no provider.
+- The naming is platform data and replicates with the scopes. How it is
+  stored and changed is the capabilities spec's proposed detail, not restated
+  here.
 
 ## 4. Surfaces
 
