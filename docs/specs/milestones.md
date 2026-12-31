@@ -7,8 +7,9 @@
 
 ## 1. Purpose
 
-A **milestone** is a verifiable, integrated delivery checkpoint — *Spanish
-beta*, *v1 launch*, *RTL-ready*. Today it exists only as a free-text tag on PM
+A **milestone** is a **release**: a verifiable, integrated delivery grouping
+named for what ships — *v1 launch*, *turtletracks v1.5* (decision `0fda34e5`).
+Today it exists only as a free-text tag on PM
 work items and a **soft** release slug stamped on governance artifact versions
 (#141/#143). Three pressures push it to a first-class platform primitive:
 
@@ -31,9 +32,10 @@ milestones by address and read the registry; they never own it.
 
 **Boundaries (the fence, held deliberately):** *initiative* = durable outcome
 stream (PM); *phase* = ordered workstream within an initiative (PM);
-*milestone* = verifiable checkpoint, potentially spanning phases, initiatives,
-scopes, and non-code work; *release* = a deployed artifact — a milestone may
-target one but must never require one.
+*milestone* = a **release** — a scheduled delivery grouping named for the
+release, potentially spanning phases, initiatives, scopes, and non-code work
+(decision `0fda34e5`). A capability, feature or gate is never a milestone: it
+is an initiative or one of its phases.
 
 ## 2. The Milestone model
 
@@ -453,8 +455,8 @@ restated here.
 - Membership storage, required/optional, readiness computation, roll-forward
   history — PM's, over the registry.
 - Artifact content/version mechanics beyond §6.1's resolution change.
-- Release/deploy tracking — a milestone may name a target release in prose;
-  releases are not modeled.
+- Deploy tracking — a milestone is the release (decision `0fda34e5`); the
+  deployed artifact (builds, stores, channels) is not modeled here.
 - **The platform event bus** — a separate component spec (§5 Events); until it
   exists there are no `milestone.*` emissions of any class except replication.
 - Auto-achievement, progress percentages, and any scheduling authority:

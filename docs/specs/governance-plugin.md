@@ -21,15 +21,18 @@ compute applicability.
 ## 2. Place in the platform
 
 Governance is a plugin: an out-of-process module the platform's gateway composes
-and the supervisor health-checks. It:
+and the platform's health poller checks. It:
 
 - **Registers** with the platform via a manifest declaring its `base_url`, its
   MCP surfaces, its health endpoint, and its scope dependency.
-- **Maps two MCP surfaces** onto platform named-surfaces (decision `70b415fd`):
+- **Maps three MCP surfaces** onto platform named-surfaces (decision `70b415fd`):
   - `main` — the real-write decision + artifact tools and the read tools.
   - `shadow` — the speculation write tools + read-real grounding, **no
     real-write** (the isolation property, decision `8a7f0a11`). Mirrors the
     monolith's `/shadow/mcp`.
+  - `remote` — the shared read tools plus one write, `record_decision`;
+    reached from outside through the authenticated remote front, mounted at
+    `/remote/mcp` (decision `e89078da`; §5).
 - **Emits decision events** on the platform's webhook channel (§7).
 - **Has a UI** (a later increment): the decision/scope/spec views and a
   *separately-mounted* shadow view (UX isolation mirrors the MCP isolation).
@@ -129,7 +132,7 @@ Carried over unchanged in shape (a lift, per the develop-in-public carve), minus
   a superseded artifact (its replacement applies instead).
   `governance_corpus_search` (#170) is the real-graph full-text read: ranked
   hits over current artifact versions (derived title + body) and current
-  decision leaves, scope-narrowable, on the shared read set (both surfaces).
+  decision leaves, scope-narrowable, on the shared read set (all three surfaces).
   Superseded artifacts/decisions and historical versions never match.
   Each artifact hit names its best-matching `section`, and `meta` filters by
   section metadata (artifact-sections spec §6).
