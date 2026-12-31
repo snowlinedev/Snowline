@@ -24,14 +24,24 @@ runtime**, the place where capabilities actually meet.
   its **own store**. Governance is the flagship; later: a private PM, a GitHub
   plugin, drift/triage carriers.
 - **Dependency direction**: plugins depend on the platform (they register and use
-  scopes); the platform depends on no plugin.
+  scopes). The platform relies on one thing a plugin provides: the release cut
+  asks whether the release is ready, and goes on with a warning when nothing
+  answers. Today it calls PM's `milestone_status` tool by name through the
+  gateway; it is to call the **Release readiness** capability instead, so that
+  it names no plugin (capabilities spec, governance artifact `e3c55a17`, §12;
+  not built).
 
 ## 3. Core principles
 
-1. **The LLM is the integration runtime.** MCP surfaces are structured CRUD; the
-   server does **no cross-domain synthesis**. Every cross-capability action is the
-   agent reading one plugin's surface and writing another's — so plugin↔plugin
-   coupling is ~nil and the platform never needs to route between plugins.
+1. **The agent is the integration runtime wherever there is one.** MCP surfaces
+   are structured CRUD; the server does **no cross-domain synthesis**. With an
+   agent in the loop, a cross-capability action is the agent reading one
+   plugin's surface and writing another's. Unattended work goes through a
+   **declared capability**, which the platform resolves to a provider; a plugin
+   never names another plugin (decisions `39f7e46d`, `fac4b899`). The rules are
+   in the capabilities spec (governance artifact `e3c55a17`), approved and
+   **not built**: until a caller has moved, it goes on calling the other
+   plugin's tools by name through the gateway.
 2. **Scopes are the shared spine.** The platform owns the scope namespace —
    identity + the `parent_id` tree + the `isolated` flag. Every plugin references
    scopes by slug; **isolation and inheritance are properties of that tree**, so
@@ -65,6 +75,7 @@ runtime**, the place where capabilities actually meet.
 | Trust layer | pluggable access gate (CIDR now, OAuth later) | built |
 | Plugin registry + manifest | what plugins exist + how they declare themselves | built |
 | Gateway | aggregate plugin surfaces onto named platform surfaces; proxy MCP + UI | spec'd (`gateway.md`) |
+| Capabilities | contract files, a scope's providers, and the gateway path for a capability call | spec'd (governance artifact `e3c55a17`); not built |
 | Health | poll plugin health; route around down/unreachable. Restarting a plugin is out of scope (`health.md`) | planned |
 | Scope namespace | the shared spine plugins reference | spec pending |
 | Milestone registry | first-class milestones: identity, lifecycle, resolution | spec'd (`milestones.md`) |
