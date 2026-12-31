@@ -17,7 +17,7 @@ runtime**, the place where capabilities actually meet.
 ## 2. Platform vs plugins
 
 - **The platform** (this repo): the **gateway** + **plugin registry** +
-  **health/supervision** + the **scope namespace** + the **milestone registry**
+  **health polling + route-around** + the **scope namespace** + the **milestone registry**
   + the **trust gate**. Small, but real — it owns the universal primitives
   (scopes, milestones) and composes everything.
 - **Plugins**: independent modules, each exposing **MCP surface(s) + a UX** over
@@ -65,7 +65,7 @@ runtime**, the place where capabilities actually meet.
 | Trust layer | pluggable access gate (CIDR now, OAuth later) | built |
 | Plugin registry + manifest | what plugins exist + how they declare themselves | built |
 | Gateway | aggregate plugin surfaces onto named platform surfaces; proxy MCP + UI | spec'd (`gateway.md`) |
-| Health + supervision | poll plugin health; restart local; route around down/unreachable | planned |
+| Health | poll plugin health; route around down/unreachable. Restarting a plugin is out of scope (`health.md`) | planned |
 | Scope namespace | the shared spine plugins reference | spec pending |
 | Milestone registry | first-class milestones: identity, lifecycle, resolution | spec'd (`milestones.md`) |
 | Governance plugin | the flagship capability (decisions + shadow + specs) | spec'd (`governance-plugin.md`) |

@@ -26,7 +26,7 @@ round-trip.
 ## 2. Place in the platform
 
 Memory is a plugin: an out-of-process module the platform's gateway composes and
-the supervisor health-checks. It:
+the platform's health poller checks. It:
 
 - **Registers** with the platform via a manifest declaring its `base_url`, its
   MCP surface, and its health endpoint (`{"/mcp": "main"}` — one surface, mapped
@@ -57,7 +57,9 @@ forever.** When a piece of working context becomes a ratified rule ("we always d
 X"), the right move is `record_decision` on the governance surface, then `forget`
 the memory (or leave it as the human-readable hook). Memory is the on-ramp;
 governance is the record. Memory intentionally has **no** supersession graph, no
-inheritance walk, no events — those are governance's job. Memory is a flat,
+inheritance walk, no decision events or webhook bus — those are governance's
+job. Its only events are `memory.set` and `memory.forgotten`, emitted through a
+transactional outbox to replicate the store to paired peers. Memory is a flat,
 scope-tagged, upsert-in-place key/value-ish store optimized for the
 session-start read.
 
@@ -201,7 +203,8 @@ automatically.
 - Inheritance / ancestor walks / isolation — memory is flat and scope-tagged;
   the isolation-aware walk is governance's.
 - Supersession / decision events / a webhook bus — a hardened memory *graduates*
-  to `record_decision` (§3), it does not accumulate a lineage here.
+  to `record_decision` (§3), it does not accumulate a lineage here. (Memory
+  does emit `memory.set` / `memory.forgotten`, for replication only.)
 - Scopes — owned by the platform; memory references a slug as a soft, optional,
   never-resolved reference.
 
